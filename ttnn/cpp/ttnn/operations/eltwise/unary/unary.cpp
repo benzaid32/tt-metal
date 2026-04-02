@@ -8,6 +8,7 @@
 #include "ttnn/operations/eltwise/complex/complex.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/graph/composite_trace.hpp"
 
 namespace ttnn::operations::unary::detail {
 
