@@ -31,7 +31,7 @@ std::array<ttnn::Tensor, 2> dispatch(
     std::optional<uint32_t> num_links,
     std::optional<tt::tt_fabric::Topology> topology,
     bool use_l1_small_for_semaphores) {
-    ttnn::graph::ScopedCompositeTrace _trace("ttnn::experimental::deepseek_prefill::dispatch");
+    TT_OP_SCOPE("ttnn::experimental::deepseek_prefill::dispatch");
     auto* mesh_device = input_tensor.device();
     auto sd_id = subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));
     auto subdevice_core_range_set = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);

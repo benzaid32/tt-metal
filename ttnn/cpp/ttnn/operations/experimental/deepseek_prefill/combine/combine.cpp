@@ -29,7 +29,7 @@ ttnn::Tensor combine(
     std::optional<tt::tt_fabric::Topology> topology,
     bool init_zeros,
     bool use_l1_small_for_semaphores) {
-    ttnn::graph::ScopedCompositeTrace _trace("ttnn::experimental::deepseek_prefill::combine");
+    TT_OP_SCOPE("ttnn::experimental::deepseek_prefill::combine");
     // Get device and subdevice info
     auto* mesh_device = dispatched_buffer.device();
     auto sd_id = subdevice_id.value_or(mesh_device->get_sub_device_ids().at(0));

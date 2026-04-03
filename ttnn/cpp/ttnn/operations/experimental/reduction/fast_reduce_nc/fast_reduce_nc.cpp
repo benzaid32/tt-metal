@@ -19,7 +19,7 @@ ttnn::Tensor fast_reduce_nc(
     const ttnn::MemoryConfig& memory_config,
     std::optional<const ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
-    ttnn::graph::ScopedCompositeTrace _trace("ttnn::experimental::fast_reduce_nc");
+    TT_OP_SCOPE("ttnn::experimental::fast_reduce_nc");
     TT_FATAL(
         input.storage_type() == StorageType::DEVICE,
         "Input tensor storage type must be DEVICE but got {}",
