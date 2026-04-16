@@ -30,8 +30,8 @@ namespace ckernel::sfpu
 sfpi_inline sfpi::vInt _float_to_int32_for_exp_21f_(sfpi::vFloat val)
 {
     sfpi::vInt exp = sfpi::exexp(val);
-    sfpi::vInt man = sfpi::exman8(val); // get mantissa with implicit bit (man in [1; 2])
-    man            = sfpi::reinterpret<sfpi::vInt>(sfpi::shft(sfpi::reinterpret<sfpi::vUInt>(man), exp));
+    sfpi::vInt man  = sfpi::exman8(val); // get mantissa with implicit bit (man in [1; 2])
+    man             = sfpi::shft(man, exp);
     return man;
 }
 
@@ -82,7 +82,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val)
     sfpi::vInt exponential_part = exexp_nodebias(sfpi::reinterpret<sfpi::vFloat>(z)); // Extract exponent ( = 2**(integer part of val/ln2))
     sfpi::vInt fractional_part  = sfpi::exman9(sfpi::reinterpret<sfpi::vFloat>(z));   // Extract mantissa ( = leftover part, in [0; 1])
 
-    sfpi::vFloat frac = sfpi::int32_to_float(fractional_part, sfpi::RoundMode::NearestEven);
+    sfpi::vFloat frac = sfpi::int32_to_float(sfpi::vInt(fractional_part), sfpi::RoundMode::NearestEven);
 
     // To refine approximation of 2**(x_f), we use an approximation of 2**x on [0; 2^23]
     // This uses a 2nd degree polynomial adjustment of the fractional part

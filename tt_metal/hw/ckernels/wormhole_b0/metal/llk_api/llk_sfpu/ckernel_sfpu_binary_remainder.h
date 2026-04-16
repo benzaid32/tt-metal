@@ -55,7 +55,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
 
     // Initial quotient approximation : q = a * 1/b
     sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
-    sfpi::vUInt q = sfpi::exman9(q_f);
+    sfpi::vInt q = sfpi::exman9(q_f);
 
     // Recompute b for chunk extraction to reduce register pressure
     b = sfpi::abs(b_signed);
@@ -64,7 +64,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
     sfpi::vFloat MANTISSA_ALIGNMENT_OFFSET = 8388608.0f;
 
     // Split q and b into 11-bit chunks to compute q * b
-    sfpi::vUInt MASK_11 = 0x7ff;
+    sfpi::vInt MASK_11 = 0x7ff;
     sfpi::vFloat q1 = int32_to_float(q & MASK_11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat q2 = int32_to_float(q >> 11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat b1 = int32_to_float((b >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
@@ -182,7 +182,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // XOR of the float bit-patterns detects sign mismatch via the MSB,
     // avoiding a compound conditional with four comparisons and an OR.
     v_if(result != sfpi::vFloat(0.0f)) {
-        sfpi::vInt signs = sfpi::reinterpret<sfpi::vUInt>(result) ^ sfpi::reinterpret<sfpi::vUInt>(b);
+        sfpi::vInt signs = sfpi::reinterpret<sfpi::vInt>(result) ^ sfpi::reinterpret<sfpi::vInt>(b);
         v_and(signs < 0);
         result += b;
     }

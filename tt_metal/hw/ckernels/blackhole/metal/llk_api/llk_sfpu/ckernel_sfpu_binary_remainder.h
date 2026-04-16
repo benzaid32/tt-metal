@@ -42,7 +42,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
 
     // Initial quotient approximation: q = a * (1/b)
     sfpi::vFloat q_f = a_f * inv_b_f + vConstFloatPrgm0;
-    sfpi::vUInt q = sfpi::exman9(q_f);
+    sfpi::vInt q = sfpi::exman9(q_f);
 
     // Compute q * b using 24-bit multiplication
     sfpi::vInt qb = __builtin_rvtt_sfpmul24(q.get(), b.get(), 0);
@@ -130,7 +130,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // XOR of the float bit-patterns detects sign mismatch via the MSB,
     // avoiding a compound conditional with four comparisons and an OR.
     v_if(result != sfpi::vFloat(0.0f)) {
-        sfpi::vInt signs = sfpi::reinterpret<sfpi::vUInt>(result) ^ sfpi::reinterpret<sfpi::vUInt>(b);
+        sfpi::vInt signs = sfpi::reinterpret<sfpi::vInt>(result) ^ sfpi::reinterpret<sfpi::vInt>(b);
         v_and(signs < 0);
         result += b;
     }

@@ -62,9 +62,7 @@ sfpi_inline void calculate_div_int32_body(
     // Halley's Method
     sfpi::vFloat e = inv_b_f * neg_b_f + sfpi::vConst1;
 
-    // Equivalent to: sfpi::vUInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vUInt a = __builtin_rvtt_sfpload(
-        sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].get(), 4, sfpi::SFPLOAD_ADDR_MODE_NOINC);
+    sfpi::vInt a = sfpi::vInt(sfpi::vUInt(sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi]));
 
     // Continue Halley's Method
     e = e * e + e;
@@ -84,8 +82,8 @@ sfpi_inline void calculate_div_int32_body(
     // the mantissa so that we extract the top 21 bits of the result.
     sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
 
-    sfpi::vUInt MASK_11 = 0x7ff;
-    sfpi::vUInt q = sfpi::exman9(q_f);
+    sfpi::vInt MASK_11 = 0x7ff;
+    sfpi::vInt q = sfpi::exman9(q_f);
 
     // Compute qb = q * b.  This tells us how close our approximation `q` is to
     // the target `a`.  Note: we only care about the top ~21 bits.
@@ -108,9 +106,7 @@ sfpi_inline void calculate_div_int32_body(
     qb += sfpi::exman9(hi) << 22;
 
     // Compute remainder.
-    // a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    a = __builtin_rvtt_sfpload(
-        sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].get(), 4, sfpi::SFPLOAD_ADDR_MODE_NOINC);
+    a = sfpi::vUInt(sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi]);
     a = sfpi::abs(a);
     sfpi::vInt r = a - qb;
     sfpi::vFloat r_f = sfpi::int32_to_float(sfpi::abs(r), sfpi::RoundMode::NearestEven);
@@ -154,19 +150,14 @@ sfpi_inline void calculate_div_int32_body(
     }
     v_endif;
 
-    sfpi::vInt result = q;
+    auto result = sfpi::vInt(q);
 
     // If a ^ b >= 0, then the result will be positive, otherwise negative.
     // Reload signed values here due to register pressure.
-    // a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    // b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-    a = __builtin_rvtt_sfpload(
-        sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].get(), 4, sfpi::SFPLOAD_ADDR_MODE_NOINC);
-    b = __builtin_rvtt_sfpload(
-        sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].get(), 4, sfpi::SFPLOAD_ADDR_MODE_NOINC);
-    sfpi::vInt sign = a ^ b;
+    a = sfpi::vUInt(sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi]);
+    b = sfpi::vUInt(sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi]);
     // Finally, if we expect a negative result, negate the value (two's complement).
-    v_if(sign < 0) {
+    v_if(sfpi::vInt(a ^ b) < 0) {
         result = -result;
 
         // Optionally, if we want "floor" rounding, check for a remainder
@@ -180,9 +171,7 @@ sfpi_inline void calculate_div_int32_body(
     }
     v_endif;
 
-    // sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-    __builtin_rvtt_sfpstore(
-        result.get(), sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].get(), 4, sfpi::SFPLOAD_ADDR_MODE_NOINC);
+    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = sfpi::vUInt(result);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
