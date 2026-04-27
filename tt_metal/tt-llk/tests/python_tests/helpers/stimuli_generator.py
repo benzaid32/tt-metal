@@ -6,6 +6,7 @@ import math
 import torch
 
 from .bfp_format_utils import bfp4b_to_float16b
+from .deprecation import deprecated
 from .format_config import (
     MXFP8_E4M3_MAX_NORMAL,
     MXFP8_E4M3_MIN_MAGNITUDE,
@@ -447,6 +448,7 @@ def _clamp_mx_tensors(
     return srcA_tensor, srcB_tensor
 
 
+@deprecated("Use generate_stimuli_v2 from helpers.stimuli_generator_v2 instead.")
 def generate_stimuli(
     stimuli_format_A=DataFormat.Float16_b,
     input_dimensions_A=[DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM],
@@ -529,6 +531,7 @@ def generate_stimuli(
     return srcA_tensor, tile_cnt_A, srcB_tensor, tile_cnt_B
 
 
+@deprecated("Use generate_stimuli_v2 from helpers.stimuli_generator_v2 instead.")
 def generate_stimuli_w_tile_dimensions(
     stimuli_format_A=DataFormat.Float16_b,
     input_dimensions_A=[DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM],
