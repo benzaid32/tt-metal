@@ -9,14 +9,18 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/tt_align.hpp>
 #include <tt-metalium/hal.hpp>
+#include <tt-metalium/tilize_utils.hpp>
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_fold {
 
-MorehFoldOperation::ProgramFactory::cached_program_t MorehFoldOperation::ProgramFactory::create(
+tt::tt_metal::ProgramDescriptor MorehFoldOperation::ProgramFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& input = tensor_args.input;
 
     auto output_size = operation_attributes.output_size;
@@ -50,7 +54,6 @@ MorehFoldOperation::ProgramFactory::cached_program_t MorehFoldOperation::Program
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
-    Program program{};
     IDevice* device = input.device();
 
     uint32_t num_units = output.logical_volume() / output.logical_shape()[-1];
@@ -84,61 +87,84 @@ MorehFoldOperation::ProgramFactory::cached_program_t MorehFoldOperation::Program
     uint32_t scratch_cb_index = tt::CBIndex::c_1;  // scratch for DRAM alignment
     uint32_t output_cb_index = tt::CBIndex::c_16;  // output
 
-    CircularBufferConfig input_cb_config =
-        CircularBufferConfig(aligned_input_cb_page_size * 2, {{input_cb_index, data_format}})
-            .set_page_size(input_cb_index, aligned_input_cb_page_size);
-    CreateCircularBuffer(program, all_cores, input_cb_config);
+    ProgramDescriptor desc;
+
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = aligned_input_cb_page_size * 2,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(input_cb_index),
+            .data_format = data_format,
+            .page_size = aligned_input_cb_page_size,
+        }}},
+    });
 
     // Create scratch CB for DRAM alignment
     if ((src_is_dram && (input_cb_page_size % dram_alignment != 0)) || is_blackhole) {
         uint32_t scratch_cb_page_size = dram_aligned_input_cb_page_size;
-        CircularBufferConfig scratch_cb_config =
-            CircularBufferConfig(4 * scratch_cb_page_size, {{scratch_cb_index, data_format}})
-                .set_page_size(scratch_cb_index, scratch_cb_page_size);
-        CreateCircularBuffer(program, all_cores, scratch_cb_config);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = 4 * scratch_cb_page_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(scratch_cb_index),
+                .data_format = data_format,
+                .page_size = scratch_cb_page_size,
+            }}},
+        });
     }
 
-    CircularBufferConfig output_cb_config =
-        CircularBufferConfig(aligned_output_cb_page_size * 2, {{output_cb_index, data_format}})
-            .set_page_size(output_cb_index, aligned_output_cb_page_size);
-    CreateCircularBuffer(program, all_cores, output_cb_config);
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = aligned_output_cb_page_size * 2,
+        .core_ranges = all_cores,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(output_cb_index),
+            .data_format = data_format,
+            .page_size = aligned_output_cb_page_size,
+        }}},
+    });
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Kernels defines
     ////////////////////////////////////////////////////////////////////////////
-    std::map<std::string, std::string> reader_defines;
-    std::map<std::string, std::string> writer_defines;
+    KernelDescriptor::Defines reader_defines;
+    KernelDescriptor::Defines writer_defines;
 
     switch (input.dtype()) {
-        case DataType::BFLOAT16: reader_defines["DTYPE_BFLOAT16"] = "1"; break;
-        case DataType::FLOAT32: reader_defines["DTYPE_FLOAT32"] = "1"; break;
+        case DataType::BFLOAT16: reader_defines.emplace_back("DTYPE_BFLOAT16", "1"); break;
+        case DataType::FLOAT32: reader_defines.emplace_back("DTYPE_FLOAT32", "1"); break;
         default: break;
     }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    std::vector<uint32_t> reader_compile_time_args{
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args{
         static_cast<uint32_t>(input_cb_index),
         static_cast<uint32_t>(output_cb_index),
         static_cast<uint32_t>(scratch_cb_index),
     };
     TensorAccessorArgs(input.buffer()).append_to(reader_compile_time_args);
 
-    std::vector<uint32_t> writer_compile_time_args{
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args{
         static_cast<uint32_t>(output_cb_index),
     };
     TensorAccessorArgs(output.buffer()).append_to(writer_compile_time_args);
 
-    const auto* const reader_kernel_file =
-        "ttnn/cpp/ttnn/operations/moreh/moreh_fold/device/kernels/reader_fold_rm.cpp";
-    const auto* const writer_kernel_file =
-        "ttnn/cpp/ttnn/operations/moreh/moreh_fold/device/kernels/writer_fold_rm.cpp";
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source = "ttnn/cpp/ttnn/operations/moreh/moreh_fold/device/kernels/reader_fold_rm.cpp";
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = all_cores;
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
+    reader_desc.defines = std::move(reader_defines);
+    reader_desc.config = ReaderConfigDescriptor{};
 
-    const auto reader_kernel_id =
-        CreateReadKernel(program, reader_kernel_file, all_cores, reader_compile_time_args, reader_defines);
-    const auto writer_kernel_id =
-        CreateWriteKernel(program, writer_kernel_file, all_cores, writer_compile_time_args, writer_defines);
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source = "ttnn/cpp/ttnn/operations/moreh/moreh_fold/device/kernels/writer_fold_rm.cpp";
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = all_cores;
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+    writer_desc.defines = std::move(writer_defines);
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
@@ -155,62 +181,43 @@ MorehFoldOperation::ProgramFactory::cached_program_t MorehFoldOperation::Program
         uint32_t aligned = (src_is_dram ? (input_cb_page_size % dram_alignment == 0) : 1);
         aligned = aligned && !is_blackhole;
 
-        std::vector<uint32_t> reader_args = {
-            input.buffer()->address(),
-            N,
-            C,
-            H,
-            W,
-            kernel_size_h,
-            kernel_size_w,
-            stride_h,
-            stride_w,
-            padding_h,
-            padding_w,
-            dilation_h,
-            dilation_w,
-            LH,
-            LW,
-            input_cb_page_size,
-            dram_aligned_input_cb_page_size,
-            aligned_output_cb_page_size,
-            start_id,
-            num_units_per_core,
-            aligned};
+        reader_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                input.buffer()->address(),
+                N,
+                C,
+                H,
+                W,
+                kernel_size_h,
+                kernel_size_w,
+                stride_h,
+                stride_w,
+                padding_h,
+                padding_w,
+                dilation_h,
+                dilation_w,
+                LH,
+                LW,
+                input_cb_page_size,
+                dram_aligned_input_cb_page_size,
+                aligned_output_cb_page_size,
+                start_id,
+                num_units_per_core,
+                aligned});
 
-        std::vector<uint32_t> writer_args = {
-            output.buffer()->address(), aligned_output_cb_page_size, start_id, num_units_per_core};
+        writer_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                output.buffer()->address(), aligned_output_cb_page_size, start_id, num_units_per_core});
 
-        SetRuntimeArgs(program, reader_kernel_id, core, reader_args);
-        SetRuntimeArgs(program, writer_kernel_id, core, writer_args);
         start_id += num_units_per_core;
     }
 
-    return {std::move(program), {reader_kernel_id, writer_kernel_id, cores}};
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+
+    return desc;
 }
 
-void MorehFoldOperation::ProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& /*operation_attributes*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& output) {
-    auto& program = cached_program.program;
-    auto& reader_kernel_id = cached_program.shared_variables.unary_reader_kernel_id;
-    auto& writer_kernel_id = cached_program.shared_variables.unary_writer_kernel_id;
-    auto& cores = cached_program.shared_variables.cores;
-    auto input_buffer_address = tensor_args.input.buffer()->address();
-    auto output_buffer_address = output.buffer()->address();
-
-    for (const auto& core : cores) {
-        {
-            auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
-            runtime_args[0] = input_buffer_address;
-        }
-
-        {
-            auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
-            runtime_args[0] = output_buffer_address;
-        }
-    }
-}
 }  // namespace ttnn::operations::moreh::moreh_fold

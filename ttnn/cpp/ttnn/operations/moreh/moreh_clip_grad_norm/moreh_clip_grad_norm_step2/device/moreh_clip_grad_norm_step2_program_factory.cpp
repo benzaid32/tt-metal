@@ -21,18 +21,19 @@ std::tuple<uint32_t, float, bool> get_p_decimal_p_is_negative(float ord) {
     return std::make_tuple(integer_part, fractional_part, p_is_negative);
 }
 
-MorehClipGradNormStep2Operation::ProgramFactory::cached_program_t
-MorehClipGradNormStep2Operation::ProgramFactory::create(
+tt::tt_metal::ProgramDescriptor MorehClipGradNormStep2Operation::ProgramFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& total_norm) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& tmp_pow_sum = tensor_args.tmp_pow_sum;
     auto norm_type = operation_attributes.norm_type;
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
-    auto program = CreateProgram();
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
@@ -45,6 +46,7 @@ MorehClipGradNormStep2Operation::ProgramFactory::create(
     //                         Core Setup
     ////////////////////////////////////////////////////////////////////////////
     CoreCoord single_core = {0, 0};
+    CoreRangeSet single_core_range = CoreRangeSet(CoreRange(single_core, single_core));
 
     ////////////////////////////////////////////////////////////////////////////
     //                         CircularBuffer Setup
@@ -62,19 +64,27 @@ MorehClipGradNormStep2Operation::ProgramFactory::create(
 
     const auto cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(total_norm.dtype());
 
-    CreateCircularBuffer(
-        program,
-        single_core,
-        cb_data_format,
-        {
-            {tt::CBIndex::c_0, in0_t},    // input(==tmp_pow_sum)
-            {tt::CBIndex::c_1, in1_t},    // decimal
-            {tt::CBIndex::c_16, out0_t},  // output(==total_norm)
-            {tt::CBIndex::c_24, im0_t},   // Sum[tmp_pow_sum](==x)
-            {tt::CBIndex::c_25, im1_t},   // x^p
-            {tt::CBIndex::c_26, im2_t},   // log(x)
-            {tt::CBIndex::c_27, im3_t},   // exp(log(x) * decimal)
+    ProgramDescriptor desc;
+
+    auto add_cb = [&](uint8_t buffer_index, uint32_t num_tiles_for_cb) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles_for_cb * tile_size(cb_data_format),
+            .core_ranges = single_core_range,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = buffer_index,
+                .data_format = cb_data_format,
+                .page_size = tile_size(cb_data_format),
+            }}},
         });
+    };
+
+    add_cb(static_cast<uint8_t>(CBIndex::c_0), in0_t);    // input(==tmp_pow_sum)
+    add_cb(static_cast<uint8_t>(CBIndex::c_1), in1_t);    // decimal
+    add_cb(static_cast<uint8_t>(CBIndex::c_16), out0_t);  // output(==total_norm)
+    add_cb(static_cast<uint8_t>(CBIndex::c_24), im0_t);   // Sum[tmp_pow_sum](==x)
+    add_cb(static_cast<uint8_t>(CBIndex::c_25), im1_t);   // x^p
+    add_cb(static_cast<uint8_t>(CBIndex::c_26), im2_t);   // log(x)
+    add_cb(static_cast<uint8_t>(CBIndex::c_27), im3_t);   // exp(log(x) * decimal)
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
@@ -86,12 +96,25 @@ MorehClipGradNormStep2Operation::ProgramFactory::create(
         "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_step2/device/kernels/"
         "writer_moreh_clip_grad_norm_step2.cpp";
 
-    std::vector<uint32_t> reader_ct_args = {};
+    KernelDescriptor::CompileTimeArgs reader_ct_args;
     TensorAccessorArgs(*tmp_pow_sum.buffer()).append_to(reader_ct_args);
-    const auto reader_kernel_id = CreateReadKernel(program, reader_kernel_file, single_core, reader_ct_args);
-    std::vector<uint32_t> writer_ct_args = {};
+
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source = reader_kernel_file;
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = single_core_range;
+    reader_desc.compile_time_args = std::move(reader_ct_args);
+    reader_desc.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor::CompileTimeArgs writer_ct_args;
     TensorAccessorArgs(*total_norm.buffer()).append_to(writer_ct_args);
-    const auto writer_kernel_id = CreateWriteKernel(program, writer_kernel_file, single_core, writer_ct_args);
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source = writer_kernel_file;
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = single_core_range;
+    writer_desc.compile_time_args = std::move(writer_ct_args);
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
@@ -100,7 +123,11 @@ MorehClipGradNormStep2Operation::ProgramFactory::create(
         "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_step2/device/kernels/"
         "moreh_clip_grad_norm_step2_kernel.cpp";
 
-    const auto compute_kernel_id = CreateComputeKernel(program, compute_kernel_file, {single_core, num_tiles});
+    KernelDescriptor compute_desc;
+    compute_desc.kernel_source = compute_kernel_file;
+    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc.core_ranges = single_core_range;
+    compute_desc.config = ComputeConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
@@ -109,54 +136,24 @@ MorehClipGradNormStep2Operation::ProgramFactory::create(
     const auto output_addr = total_norm.buffer()->address();
 
     // reader
-    const std::array reader_runtime_args{
-        input_addr, static_cast<uint32_t>(num_tiles), *reinterpret_cast<uint32_t*>(&decimal)};
-    SetRuntimeArgs(program, reader_kernel_id, single_core, reader_runtime_args);
+    reader_desc.runtime_args.emplace_back(
+        single_core,
+        KernelDescriptor::CoreRuntimeArgs{
+            input_addr, static_cast<uint32_t>(num_tiles), std::bit_cast<uint32_t>(decimal)});
 
     // writer
-    const std::array writer_runtime_args{output_addr};
-    SetRuntimeArgs(program, writer_kernel_id, single_core, writer_runtime_args);
+    writer_desc.runtime_args.emplace_back(single_core, KernelDescriptor::CoreRuntimeArgs{output_addr});
 
     // compute
-    const std::array compute_runtime_args{static_cast<uint32_t>(num_tiles), p, static_cast<uint32_t>(p_is_negative)};
-    SetRuntimeArgs(program, compute_kernel_id, single_core, compute_runtime_args);
+    compute_desc.runtime_args.emplace_back(
+        single_core,
+        KernelDescriptor::CoreRuntimeArgs{static_cast<uint32_t>(num_tiles), p, static_cast<uint32_t>(p_is_negative)});
 
-    return {std::move(program), {reader_kernel_id, writer_kernel_id, compute_kernel_id, single_core}};
-}
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
 
-void MorehClipGradNormStep2Operation::ProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& total_norm) {
-    auto& program = cached_program.program;
-    auto& reader_kernel_id = cached_program.shared_variables.reader_kernel_id;
-    auto& writer_kernel_id = cached_program.shared_variables.writer_kernel_id;
-    auto& compute_kernel_id = cached_program.shared_variables.compute_kernel_id;
-    auto single_core = cached_program.shared_variables.single_core;
-
-    const auto norm_type = operation_attributes.norm_type;
-    auto [p, decimal, p_is_negative] = get_p_decimal_p_is_negative(1.0f / norm_type);
-
-    const auto input_address = tensor_args.tmp_pow_sum.buffer()->address();
-    const auto output_address = total_norm.buffer()->address();
-
-    {
-        auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, single_core);
-        runtime_args[0] = input_address;
-        runtime_args[2] = *reinterpret_cast<uint32_t*>(&decimal);
-    }
-
-    {
-        auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, single_core);
-        runtime_args[0] = output_address;
-    }
-
-    {
-        auto& runtime_args = GetRuntimeArgs(program, compute_kernel_id, single_core);
-        runtime_args[1] = p;
-        runtime_args[2] = static_cast<uint32_t>(p_is_negative);
-    }
+    return desc;
 }
 
 }  // namespace ttnn::operations::moreh::moreh_clip_grad_norm_step2

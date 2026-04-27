@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
+
 #include "moreh_group_norm_device_operation.hpp"
 #include <tt-metalium/work_split.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
@@ -19,18 +21,20 @@ inline uint32_t get_block_size(uint32_t num_tiles, uint32_t max_block_size) {
 }
 
 namespace ttnn::operations::moreh::moreh_group_norm {
-MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormOperation::MorehGroupNormFactory::create(
+
+tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& outputs) {
     using namespace tt;
     using namespace tt::constants;
+    using namespace tt::tt_metal;
 
     const auto& input = tensor_args.input;
-    auto gamma = tensor_args.gamma;
-    auto beta = tensor_args.beta;
-    auto mean = outputs[1];
-    auto rstd = outputs[2];
+    const auto& gamma = tensor_args.gamma;
+    const auto& beta = tensor_args.beta;
+    const auto& mean = outputs[1];
+    const auto& rstd = outputs[2];
 
     auto& output = outputs[0].value();
 
@@ -41,7 +45,6 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
     auto* device = input.device();
-    auto program = CreateProgram();
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Parameters Setup
@@ -79,7 +82,7 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
     const auto f_c = static_cast<float>(num_channels) / static_cast<float>(num_groups);
     const auto f_ht = static_cast<float>(origin_h) / static_cast<float>(TILE_HEIGHT);
     const auto f_wt = static_cast<float>(origin_w) / static_cast<float>(TILE_WIDTH);
-    auto scaler = 1.0f / (static_cast<float>(TILE_WIDTH) * sqrt(f_c * f_ht * f_wt));
+    float scaler = 1.0f / (static_cast<float>(TILE_WIDTH) * std::sqrt(f_c * f_ht * f_wt));
 
     const bool gamma_has_value = gamma.has_value();
     const bool beta_has_value = beta.has_value();
@@ -150,30 +153,41 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
         log_info(LogTest, "Small moreh_group_norm algorithm is selected.");
     }
 
-    CreateCircularBuffer(
-        program,
-        all_cores,
-        cb_data_format,
-        {
-            {CBIndex::c_0, in0_t},    // input
-            {CBIndex::c_1, in1_t},    // scaler
-            {CBIndex::c_2, in2_t},    // eps
-            {CBIndex::c_3, in3_t},    // gamma
-            {CBIndex::c_4, in4_t},    // beta
-            {CBIndex::c_5, in5_t},    // mask_h
-            {CBIndex::c_6, in6_t},    // mask_w
-            {CBIndex::c_16, out0_t},  // output
-            {CBIndex::c_17, out1_t},  // mean
-            {CBIndex::c_18, out2_t},  // rstd
-            {CBIndex::c_24, im0_t},   // E[x]
-            {CBIndex::c_25, im1_t},   // x - E[x]
-            {CBIndex::c_26, im2_t},   // (x - E[x])^2
-            {CBIndex::c_27, im3_t},   // Sum[(x - E[x])^2]
-            {CBIndex::c_28, im4_t},   // E[(x - E[x])^2] = Var[x]
-            {CBIndex::c_29, im5_t},   // 1.0/(sqrt(Var[x] + eps))
-            {CBIndex::c_30, im6_t},   // y * gamm + beta
-            {CBIndex::c_31, im7_t},   // Sum[x]
+    ProgramDescriptor desc;
+
+    auto add_cb = [&](CBIndex cb_index, uint32_t num_tiles) {
+        if (num_tiles == 0) {
+            return;
+        }
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles * single_tile_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_index),
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
         });
+    };
+
+    add_cb(CBIndex::c_0, in0_t);    // input
+    add_cb(CBIndex::c_1, in1_t);    // scaler
+    add_cb(CBIndex::c_2, in2_t);    // eps
+    add_cb(CBIndex::c_3, in3_t);    // gamma
+    add_cb(CBIndex::c_4, in4_t);    // beta
+    add_cb(CBIndex::c_5, in5_t);    // mask_h
+    add_cb(CBIndex::c_6, in6_t);    // mask_w
+    add_cb(CBIndex::c_16, out0_t);  // output
+    add_cb(CBIndex::c_17, out1_t);  // mean
+    add_cb(CBIndex::c_18, out2_t);  // rstd
+    add_cb(CBIndex::c_24, im0_t);   // E[x]
+    add_cb(CBIndex::c_25, im1_t);   // x - E[x]
+    add_cb(CBIndex::c_26, im2_t);   // (x - E[x])^2
+    add_cb(CBIndex::c_27, im3_t);   // Sum[(x - E[x])^2]
+    add_cb(CBIndex::c_28, im4_t);   // E[(x - E[x])^2] = Var[x]
+    add_cb(CBIndex::c_29, im5_t);   // 1.0/(sqrt(Var[x] + eps))
+    add_cb(CBIndex::c_30, im6_t);   // y * gamm + beta
+    add_cb(CBIndex::c_31, im7_t);   // Sum[x]
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
@@ -187,52 +201,48 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
     const std::string writer_kernel_file(
         "ttnn/cpp/ttnn/operations/moreh/moreh_group_norm/device/kernels/dataflow/writer_moreh_group_norm.cpp");
 
-    std::vector<uint32_t> reader_compile_time_args{
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args{
         static_cast<uint32_t>(gamma_has_value), static_cast<uint32_t>(beta_has_value)};
-    TensorAccessorArgs(input.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(*input.buffer()).append_to(reader_compile_time_args);
     TensorAccessorArgs(gamma_has_value ? gamma->buffer() : nullptr).append_to(reader_compile_time_args);
     TensorAccessorArgs(beta_has_value ? beta->buffer() : nullptr).append_to(reader_compile_time_args);
 
-    std::vector<uint32_t> writer_compile_time_args{
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args{
         static_cast<uint32_t>(mean_has_value), static_cast<uint32_t>(rstd_has_value)};
-    TensorAccessorArgs(output.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(*output.buffer()).append_to(writer_compile_time_args);
     TensorAccessorArgs(mean_has_value ? mean.value().buffer() : nullptr).append_to(writer_compile_time_args);
     TensorAccessorArgs(rstd_has_value ? rstd.value().buffer() : nullptr).append_to(writer_compile_time_args);
 
-    const auto reader_kernels_id = CreateReadKernel(program, reader_kernel_file, all_cores, reader_compile_time_args);
-    const auto writer_kernels_id = CreateWriteKernel(program, writer_kernel_file, all_cores, writer_compile_time_args);
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source = reader_kernel_file;
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = all_cores;
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
+    reader_desc.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source = writer_kernel_file;
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = all_cores;
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+    writer_desc.config = WriterConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    std::map<std::string, std::string> compute_defines{};
-    compute_defines["REDUCE_OP"] = "PoolType::AVG";
-    compute_defines["REDUCE_DIM"] = "ReduceDim::REDUCE_SCALAR";
+    KernelDescriptor::Defines compute_defines{
+        {"REDUCE_OP", "PoolType::AVG"},
+        {"REDUCE_DIM", "ReduceDim::REDUCE_SCALAR"},
+    };
 
     const auto* const compute_kernel_file =
         use_large_algorithm
             ? "ttnn/cpp/ttnn/operations/moreh/moreh_layer_norm/device/kernels/moreh_layer_norm_large_kernel.cpp"
             : "ttnn/cpp/ttnn/operations/moreh/moreh_layer_norm/device/kernels/moreh_layer_norm_small_kernel.cpp";
 
-    const std::vector<uint32_t> compute_args_group_1{
-        num_rows_per_core_group_1,
-        origin_h,
-        origin_w,
-        num_inner_tiles,
-        block_size,
-        static_cast<uint32_t>(gamma_has_value),
-        static_cast<uint32_t>(beta_has_value),
-        static_cast<uint32_t>(mean_has_value),
-        static_cast<uint32_t>(rstd_has_value),
-        static_cast<uint32_t>(is_lastdim_layernorm),
-        static_cast<uint32_t>(is_group_norm)};
-
-    CreateComputeKernel(
-        program, compute_kernel_file, {core_group_1, num_rows_per_core_group_1, compute_args_group_1}, compute_defines);
-
-    if (!core_group_2.ranges().empty()) {
-        const std::vector<uint32_t> compute_args_group_2{
-            num_rows_per_core_group_2,
+    auto make_compute_args = [&](uint32_t num_rows_per_core) -> KernelDescriptor::CompileTimeArgs {
+        return {
+            num_rows_per_core,
             origin_h,
             origin_w,
             num_inner_tiles,
@@ -243,12 +253,25 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
             static_cast<uint32_t>(rstd_has_value),
             static_cast<uint32_t>(is_lastdim_layernorm),
             static_cast<uint32_t>(is_group_norm)};
+    };
 
-        CreateComputeKernel(
-            program,
-            compute_kernel_file,
-            {core_group_2, num_rows_per_core_group_2, compute_args_group_2},
-            compute_defines);
+    KernelDescriptor compute_desc_1;
+    compute_desc_1.kernel_source = compute_kernel_file;
+    compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc_1.core_ranges = core_group_1;
+    compute_desc_1.compile_time_args = make_compute_args(num_rows_per_core_group_1);
+    compute_desc_1.defines = compute_defines;
+    compute_desc_1.config = ComputeConfigDescriptor{};
+
+    bool has_core_group_2 = !core_group_2.ranges().empty();
+    KernelDescriptor compute_desc_2;
+    if (has_core_group_2) {
+        compute_desc_2.kernel_source = compute_kernel_file;
+        compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        compute_desc_2.core_ranges = core_group_2;
+        compute_desc_2.compile_time_args = make_compute_args(num_rows_per_core_group_2);
+        compute_desc_2.defines = compute_defines;
+        compute_desc_2.config = ComputeConfigDescriptor{};
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -263,6 +286,9 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
     const auto gamma_addr = gamma_has_value ? gamma.value().buffer()->address() : 0;
     const auto beta_addr = beta_has_value ? beta.value().buffer()->address() : 0;
 
+    const uint32_t scaler_bits = std::bit_cast<uint32_t>(scaler);
+    const uint32_t eps_bits = std::bit_cast<uint32_t>(eps);
+
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -276,83 +302,48 @@ MorehGroupNormOperation::MorehGroupNormFactory::cached_program_t MorehGroupNormO
         }
 
         // reader
-        const std::vector<uint32_t> reader_runtime_args{
-            input_addr,
-            gamma_addr,
-            beta_addr,
-            *reinterpret_cast<uint32_t*>(&scaler),
-            *reinterpret_cast<uint32_t*>(&eps),
-            tile_offset,
-            num_rows_per_core,
-            num_inner_tiles,
-            num_channels,
-            origin_h,
-            origin_w,
-            block_size,
-        };
-        SetRuntimeArgs(program, reader_kernels_id, core, reader_runtime_args);
+        reader_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                input_addr,
+                gamma_addr,
+                beta_addr,
+                scaler_bits,
+                eps_bits,
+                tile_offset,
+                num_rows_per_core,
+                num_inner_tiles,
+                num_channels,
+                origin_h,
+                origin_w,
+                block_size,
+            });
 
         // writer
-        const std::vector<uint32_t> writer_runtime_args{
-            output_addr,
-            mean_addr,
-            rstd_addr,
-            tile_offset,
-            num_rows_per_core,
-            num_inner_tiles,
-            num_groups,
-            block_size,
-        };
-        SetRuntimeArgs(program, writer_kernels_id, core, writer_runtime_args);
+        writer_desc.runtime_args.emplace_back(
+            core,
+            KernelDescriptor::CoreRuntimeArgs{
+                output_addr,
+                mean_addr,
+                rstd_addr,
+                tile_offset,
+                num_rows_per_core,
+                num_inner_tiles,
+                num_groups,
+                block_size,
+            });
 
         tile_offset += num_rows_per_core * num_inner_tiles;
     }
 
-    return {std::move(program), {reader_kernels_id, writer_kernels_id, num_cores_to_be_used, num_cores_y}};
-}
-
-void MorehGroupNormOperation::MorehGroupNormFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& /*operation_attributes*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto* input_buffer = tensor_args.input.buffer();
-    auto* gamma_buffer = tensor_args.gamma.has_value() ? tensor_args.gamma.value().buffer() : nullptr;
-    auto* beta_buffer = tensor_args.beta.has_value() ? tensor_args.beta.value().buffer() : nullptr;
-
-    auto* ouput_buffer = tensor_return_value[0]->buffer();
-    auto* mean_buffer = tensor_return_value[1]->buffer();
-    auto* rstd_buffer = tensor_return_value[2]->buffer();
-
-    auto reader_kernels_id = cached_program.shared_variables.reader_kernels_id;
-    auto writer_kernels_id = cached_program.shared_variables.writer_kernels_id;
-    auto num_cores_to_be_used = cached_program.shared_variables.num_cores_to_be_used;
-    auto num_cores_y = cached_program.shared_variables.num_cores_y;
-
-    for (uint32_t i = 0; i < num_cores_to_be_used; ++i) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-
-        {
-            auto& runtime_args = GetRuntimeArgs(cached_program.program, reader_kernels_id, core);
-            runtime_args[0] = input_buffer->address();
-            if (gamma_buffer != nullptr) {
-                runtime_args[1] = gamma_buffer->address();
-            }
-            if (beta_buffer != nullptr) {
-                runtime_args[2] = beta_buffer->address();
-            }
-        }
-
-        {
-            auto& runtime_args = GetRuntimeArgs(cached_program.program, writer_kernels_id, core);
-            runtime_args[0] = ouput_buffer->address();
-            if (mean_buffer != nullptr) {
-                runtime_args[1] = mean_buffer->address();
-            }
-            if (rstd_buffer != nullptr) {
-                runtime_args[2] = rstd_buffer->address();
-            }
-        }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc_1));
+    if (has_core_group_2) {
+        desc.kernels.push_back(std::move(compute_desc_2));
     }
+
+    return desc;
 }
+
 }  // namespace ttnn::operations::moreh::moreh_group_norm

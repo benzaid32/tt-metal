@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
 #include "moreh_mean_backward_device_operation.hpp"
 #include <tt-metalium/work_split.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
@@ -48,24 +47,19 @@ ttnn::Shape get_output_grad_shape(
 
 namespace ttnn::operations::moreh::moreh_mean_backward {
 
-static constexpr const char* READER_KERNEL_PATH =
-    "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/reader_moreh_mean_backward.cpp";
-static constexpr const char* WRITER_KERNEL_PATH =
-    "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/writer_moreh_mean_backward.cpp";
-static constexpr const char* COMPUTE_KERNEL_PATH =
-    "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/moreh_mean_backward.cpp";
-
-ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
+tt::tt_metal::ProgramDescriptor MorehMeanBackwardOperation::MorehMeanBackwardFactory::create_descriptor(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
+    using namespace tt;
+    using namespace tt::tt_metal;
+
     const auto& output_grad = tensor_args.output_grad;
     const auto& input_grad = output;
-    const auto& keepdim = operation_attributes.keepdim;
-    const auto& dims = operation_attributes.dims;
+    auto keepdim = operation_attributes.keepdim;
+    auto dims = operation_attributes.dims;
     auto compute_kernel_config =
         init_device_compute_kernel_config(output_grad.device()->arch(), operation_attributes.compute_kernel_config);
-
     ////////////////////////////////////////////////////////////////////////////
     //                      Device Setup
     ////////////////////////////////////////////////////////////////////////////
@@ -75,7 +69,6 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
     //                         Parameters Setup
     ////////////////////////////////////////////////////////////////////////////
     const auto cb_data_format = datatype_to_dataformat_converter(output_grad.dtype());
-    const uint32_t cb_tile_size = tile_size(cb_data_format);
 
     const auto& input_grad_shape = input_grad.logical_shape();
     const uint32_t input_grad_rank = input_grad_shape.rank();
@@ -99,6 +92,7 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
     ////////////////////////////////////////////////////////////////////////////
     //                         Core Setup
     ////////////////////////////////////////////////////////////////////////////
+
     auto grid = device->compute_with_storage_grid_size();
     const auto num_cores_y = grid.y;
 
@@ -108,118 +102,124 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
          core_group_1,
          core_group_2,
          num_cols_per_core_group_1,
-         num_cols_per_core_group_2] = split_work_to_cores(grid, num_input_grad_tiles);
+         num_cols_per_core_group_2] = tt::tt_metal::split_work_to_cores(grid, num_input_grad_tiles);
+
+    ProgramDescriptor desc;
 
     ////////////////////////////////////////////////////////////////////////////
     //                         CircularBuffer Setup
     ////////////////////////////////////////////////////////////////////////////
-    ProgramDescriptor desc;
-
     desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * cb_tile_size,
+        .total_size = 2 * tile_size(cb_data_format),
         .core_ranges = all_cores,
         .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_0,
+            .buffer_index = static_cast<uint8_t>(CBIndex::c_0),
             .data_format = cb_data_format,
-            .page_size = cb_tile_size,
+            .page_size = tile_size(cb_data_format),
         }}},
     });  // input
     desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * cb_tile_size,
+        .total_size = tile_size(cb_data_format),
         .core_ranges = all_cores,
         .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_1,
+            .buffer_index = static_cast<uint8_t>(CBIndex::c_1),
             .data_format = cb_data_format,
-            .page_size = cb_tile_size,
+            .page_size = tile_size(cb_data_format),
         }}},
     });  // zero
     desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * cb_tile_size,
+        .total_size = tile_size(cb_data_format),
         .core_ranges = all_cores,
         .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_2,
+            .buffer_index = static_cast<uint8_t>(CBIndex::c_2),
             .data_format = cb_data_format,
-            .page_size = cb_tile_size,
+            .page_size = tile_size(cb_data_format),
         }}},
     });  // scalar
     desc.cbs.push_back(CBDescriptor{
-        .total_size = 1 * cb_tile_size,
+        .total_size = tile_size(cb_data_format),
         .core_ranges = all_cores,
         .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_24,
+            .buffer_index = static_cast<uint8_t>(CBIndex::c_24),
             .data_format = cb_data_format,
-            .page_size = cb_tile_size,
+            .page_size = tile_size(cb_data_format),
         }}},
     });
     desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * cb_tile_size,
+        .total_size = 2 * tile_size(cb_data_format),
         .core_ranges = all_cores,
         .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = tt::CBIndex::c_16,
+            .buffer_index = static_cast<uint8_t>(CBIndex::c_16),
             .data_format = cb_data_format,
-            .page_size = cb_tile_size,
+            .page_size = tile_size(cb_data_format),
         }}},
     });  // output
 
     ////////////////////////////////////////////////////////////////////////////
     //                      DataMovementKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    KernelDescriptor::CompileTimeArgs reader_ct_args = {input_grad_rank};
-    TensorAccessorArgs(output_grad.buffer()).append_to(reader_ct_args);
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args = {input_grad_rank};
+    TensorAccessorArgs(*output_grad.buffer()).append_to(reader_compile_time_args);
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args;
+    TensorAccessorArgs(*input_grad.buffer()).append_to(writer_compile_time_args);
 
     KernelDescriptor reader_desc;
-    reader_desc.kernel_source = READER_KERNEL_PATH;
+    reader_desc.kernel_source =
+        "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/reader_moreh_mean_backward.cpp";
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct_args);
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
     reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.runtime_args.reserve(num_cores_to_be_used);
-
-    KernelDescriptor::CompileTimeArgs writer_ct_args;
-    TensorAccessorArgs(input_grad.buffer()).append_to(writer_ct_args);
 
     KernelDescriptor writer_desc;
-    writer_desc.kernel_source = WRITER_KERNEL_PATH;
+    writer_desc.kernel_source =
+        "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/writer_moreh_mean_backward.cpp";
     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
     writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.reserve(num_cores_to_be_used);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    KernelDescriptor::Defines compute_defines;
+    std::map<std::string, std::string> compute_defines_map;
     if (fp32_dest_acc_en) {
-        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
+        compute_defines_map["FP32_DEST_ACC_EN"] = "1";
     }
+    KernelDescriptor::Defines compute_defines(compute_defines_map.begin(), compute_defines_map.end());
+    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
 
-    ComputeConfigDescriptor compute_config{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode,
-    };
-
-    // Compute kernel for core_group_1
     KernelDescriptor compute_desc_1;
-    compute_desc_1.kernel_source = COMPUTE_KERNEL_PATH;
+    compute_desc_1.kernel_source =
+        "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/moreh_mean_backward.cpp";
     compute_desc_1.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute_desc_1.core_ranges = core_group_1;
     compute_desc_1.compile_time_args = {num_cols_per_core_group_1, need_bcast_dim[0], need_bcast_dim[1]};
     compute_desc_1.defines = compute_defines;
-    compute_desc_1.config = compute_config;
+    compute_desc_1.config = ComputeConfigDescriptor{
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = unpack_to_dest_mode,
+        .math_approx_mode = math_approx_mode,
+    };
 
-    // Compute kernel for core_group_2 (may be empty)
     KernelDescriptor compute_desc_2;
     bool has_core_group_2 = !core_group_2.ranges().empty();
     if (has_core_group_2) {
-        compute_desc_2.kernel_source = COMPUTE_KERNEL_PATH;
+        compute_desc_2.kernel_source =
+            "ttnn/cpp/ttnn/operations/moreh/moreh_mean_backward/device/kernels/moreh_mean_backward.cpp";
         compute_desc_2.source_type = KernelDescriptor::SourceType::FILE_PATH;
         compute_desc_2.core_ranges = core_group_2;
         compute_desc_2.compile_time_args = {num_cols_per_core_group_2, need_bcast_dim[0], need_bcast_dim[1]};
         compute_desc_2.defines = compute_defines;
-        compute_desc_2.config = compute_config;
+        compute_desc_2.config = ComputeConfigDescriptor{
+            .math_fidelity = math_fidelity,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .dst_full_sync_en = dst_full_sync_en,
+            .unpack_to_dest_mode = unpack_to_dest_mode,
+            .math_approx_mode = math_approx_mode,
+        };
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -230,6 +230,8 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
         num_dim *= input_grad_shape[dim];
     }
 
+    const uint32_t output_grad_addr = output_grad.buffer()->address();
+    const uint32_t input_grad_addr = input_grad.buffer()->address();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -242,9 +244,8 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
             TT_THROW("Core not in specified core ranges.");
         }
 
-        // Build reader runtime args: addr, num_tiles, offset, num_dim, then dim vectors
-        KernelDescriptor::CoreRuntimeArgs reader_rt_args;
-        reader_rt_args.push_back(output_grad.buffer()->address());
+        std::vector<uint32_t> reader_rt_args;
+        reader_rt_args.push_back(output_grad_addr);
         reader_rt_args.push_back(num_tiles_per_core);
         reader_rt_args.push_back(tile_offset);
         reader_rt_args.push_back(num_dim);
@@ -252,9 +253,11 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
         reader_rt_args.insert(reader_rt_args.end(), input_grad_dim.begin(), input_grad_dim.end());
         reader_rt_args.insert(reader_rt_args.end(), need_bcast_dim.begin(), need_bcast_dim.end());
 
-        reader_desc.runtime_args.emplace_back(core, std::move(reader_rt_args));
+        reader_desc.runtime_args.emplace_back(
+            core, KernelDescriptor::CoreRuntimeArgs(reader_rt_args.begin(), reader_rt_args.end()));
 
-        writer_desc.emplace_runtime_args(core, {input_grad.buffer(), num_tiles_per_core, tile_offset});
+        writer_desc.runtime_args.emplace_back(
+            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, num_tiles_per_core, tile_offset});
 
         tile_offset += num_tiles_per_core;
     }
@@ -268,5 +271,4 @@ ProgramDescriptor MorehMeanBackwardOperation::create_descriptor(
 
     return desc;
 }
-
 }  // namespace ttnn::operations::moreh::moreh_mean_backward

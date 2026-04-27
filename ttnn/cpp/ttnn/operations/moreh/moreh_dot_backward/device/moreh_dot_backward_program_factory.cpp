@@ -7,7 +7,8 @@
 #include "ttnn/operations/moreh/moreh_helper_functions.hpp"
 
 namespace ttnn::operations::moreh::moreh_dot_backward {
-MorehDotBackwardOperation::SingleCore::cached_program_t MorehDotBackwardOperation::SingleCore::create(
+
+tt::tt_metal::ProgramDescriptor MorehDotBackwardOperation::SingleCore::create_descriptor(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -19,11 +20,12 @@ MorehDotBackwardOperation::SingleCore::cached_program_t MorehDotBackwardOperatio
     const auto& other = tensor_args.other;
     const auto& input_grad = tensor_return_value.at(0);
     const auto& other_grad = tensor_return_value.at(1);
-    Program program{};
+
     CoreCoord core = {0, 0};
-    const uint32_t core_num = 1;
+    CoreRangeSet core_range = CoreRangeSet(CoreRange(core, core));
 
     tt::DataFormat cb_data_format = datatype_to_dataformat_converter(output_grad.dtype());
+    uint32_t single_tile_size = tile_size(cb_data_format);
 
     auto* src0_buffer = output_grad.buffer();
     auto* src1_buffer = input.buffer();
@@ -37,21 +39,31 @@ MorehDotBackwardOperation::SingleCore::cached_program_t MorehDotBackwardOperatio
     const uint32_t out0_t = 2;
     const uint32_t out1_t = 2;
 
-    CreateCircularBuffer(
-        program,
-        std::set<CoreRange>{CoreRange(core, core)},
-        cb_data_format,
-        {
-            {CBIndex::c_0, in0_t},
-            {CBIndex::c_1, in1_t},
-            {CBIndex::c_2, in2_t},
-            {CBIndex::c_16, out0_t},
-            {CBIndex::c_17, out1_t},
+    ProgramDescriptor desc;
+
+    // ---- Circular buffers ----
+    auto make_cb = [&](uint8_t cb_idx, uint32_t num_tiles) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_tiles * single_tile_size,
+            .core_ranges = core_range,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = cb_idx,
+                .data_format = cb_data_format,
+                .page_size = single_tile_size,
+            }}},
         });
+    };
+    make_cb(static_cast<uint8_t>(CBIndex::c_0), in0_t);
+    make_cb(static_cast<uint8_t>(CBIndex::c_1), in1_t);
+    make_cb(static_cast<uint8_t>(CBIndex::c_2), in2_t);
+    make_cb(static_cast<uint8_t>(CBIndex::c_16), out0_t);
+    make_cb(static_cast<uint8_t>(CBIndex::c_17), out1_t);
+
     bool has_input_grad = input_grad.has_value();
     bool has_other_grad = other_grad.has_value();
 
-    std::vector<uint32_t> reader_compile_time_args = {};
+    // ---- Reader kernel ----
+    KernelDescriptor::CompileTimeArgs reader_compile_time_args = {};
     TensorAccessorArgs(src0_buffer).append_to(reader_compile_time_args);
     TensorAccessorArgs(src1_buffer).append_to(reader_compile_time_args);
     TensorAccessorArgs(src2_buffer).append_to(reader_compile_time_args);
@@ -73,86 +85,67 @@ MorehDotBackwardOperation::SingleCore::cached_program_t MorehDotBackwardOperatio
         dst1_address = dst1_buffer->address();
     }
 
-    std::vector<uint32_t> writer_compile_time_args = {
-        (std::uint32_t)CBIndex::c_16,
-        (std::uint32_t)CBIndex::c_17,
+    // ---- Writer kernel ----
+    KernelDescriptor::CompileTimeArgs writer_compile_time_args = {
+        static_cast<uint32_t>(CBIndex::c_16),
+        static_cast<uint32_t>(CBIndex::c_17),
     };
-
     TensorAccessorArgs(has_input_grad ? input_grad.value().buffer() : nullptr).append_to(writer_compile_time_args);
     TensorAccessorArgs(has_other_grad ? other_grad.value().buffer() : nullptr).append_to(writer_compile_time_args);
 
-    const auto* const reader_kernel_file =
+    KernelDescriptor reader_desc;
+    reader_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/moreh/moreh_dot_backward/device/kernels/reader_moreh_dot_backward.cpp";
-    const auto* const writer_kernel_file =
+    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_desc.core_ranges = core_range;
+    reader_desc.compile_time_args = std::move(reader_compile_time_args);
+    reader_desc.config = ReaderConfigDescriptor{};
+    reader_desc.runtime_args.emplace_back(
+        core,
+        KernelDescriptor::CoreRuntimeArgs{
+            static_cast<uint32_t>(has_input_grad),
+            static_cast<uint32_t>(has_other_grad),
+            src0_buffer->address(),
+            src1_buffer->address(),
+            src2_buffer->address(),
+            num_tiles,
+            0});
+
+    KernelDescriptor writer_desc;
+    writer_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/moreh/moreh_dot_backward/device/kernels/writer_moreh_dot_backward.cpp";
+    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_desc.core_ranges = core_range;
+    writer_desc.compile_time_args = std::move(writer_compile_time_args);
+    writer_desc.config = WriterConfigDescriptor{};
+    writer_desc.runtime_args.emplace_back(
+        core,
+        KernelDescriptor::CoreRuntimeArgs{
+            static_cast<uint32_t>(has_input_grad),
+            static_cast<uint32_t>(has_other_grad),
+            dst0_address,
+            dst1_address,
+            num_tiles,
+            0});
 
-    const auto reader_kernel_id = CreateReadKernel(program, reader_kernel_file, core, reader_compile_time_args);
-    const auto writer_kernel_id = CreateWriteKernel(program, writer_kernel_file, core, writer_compile_time_args);
-
-    std::vector<uint32_t> compute_kernel_args = {};
-    std::map<std::string, std::string> compute_defines;
-
-    const auto* const compute_kernel_file =
+    // ---- Compute kernel ----
+    KernelDescriptor compute_desc;
+    compute_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/moreh/moreh_dot_backward/device/kernels/moreh_dot_backward.cpp";
-    const auto compute_kernel_id =
-        CreateComputeKernel(program, compute_kernel_file, {core, core_num, compute_kernel_args}, compute_defines);
-
-    SetRuntimeArgs(
-        program,
-        reader_kernel_id,
+    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_desc.core_ranges = core_range;
+    compute_desc.compile_time_args = {};
+    compute_desc.config = ComputeConfigDescriptor{};
+    compute_desc.runtime_args.emplace_back(
         core,
-        {(std::uint32_t)has_input_grad,
-         (std::uint32_t)has_other_grad,
-         src0_buffer->address(),
-         src1_buffer->address(),
-         src2_buffer->address(),
-         num_tiles,
-         0});
+        KernelDescriptor::CoreRuntimeArgs{
+            static_cast<uint32_t>(has_input_grad), static_cast<uint32_t>(has_other_grad), num_tiles});
 
-    SetRuntimeArgs(
-        program, compute_kernel_id, core, {(std::uint32_t)has_input_grad, (std::uint32_t)has_other_grad, num_tiles});
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
 
-    SetRuntimeArgs(
-        program,
-        writer_kernel_id,
-        core,
-        {(std::uint32_t)has_input_grad, (std::uint32_t)has_other_grad, dst0_address, dst1_address, num_tiles, 0});
-
-    return {
-        std::move(program), {.unary_reader_kernel_id = reader_kernel_id, .unary_writer_kernel_id = writer_kernel_id}};
-}
-
-void MorehDotBackwardOperation::SingleCore::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const operation_attributes_t& /*operation_attributes*/,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto& program = cached_program.program;
-    auto& unary_reader_kernel_id = cached_program.shared_variables.unary_reader_kernel_id;
-    auto& unary_writer_kernel_id = cached_program.shared_variables.unary_writer_kernel_id;
-
-    const auto& output_grad_buffer = tensor_args.output_grad.buffer();
-    const auto& input_buffer = tensor_args.input.buffer();
-    const auto& other_buffer = tensor_args.other.buffer();
-    const auto& input_grad_buffer = tensor_return_value.at(0);
-    const auto& other_grad_buffer = tensor_return_value.at(1);
-
-    {
-        auto& runtime_args = tt::tt_metal::GetRuntimeArgs(program, unary_reader_kernel_id, CoreCoord{0, 0});
-        runtime_args[2] = output_grad_buffer->address();
-        runtime_args[3] = input_buffer->address();
-        runtime_args[4] = other_buffer->address();
-    }
-
-    {
-        auto& runtime_args = tt::tt_metal::GetRuntimeArgs(program, unary_writer_kernel_id, CoreCoord{0, 0});
-        if (input_grad_buffer.has_value()) {
-            runtime_args[2] = input_grad_buffer.value().buffer()->address();
-        }
-        if (other_grad_buffer.has_value()) {
-            runtime_args[3] = other_grad_buffer.value().buffer()->address();
-        }
-    }
+    return desc;
 }
 
 }  // namespace ttnn::operations::moreh::moreh_dot_backward
