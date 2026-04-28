@@ -381,9 +381,8 @@ inline void _llk_pack_fast_tilize_addrmod_config_(const std::uint32_t unit_dim)
         .set(ADDR_MOD_3);
 }
 
-inline void _llk_pack_fast_tilize_mop_config_([[maybe_unused]] const std::uint32_t unit_dim)
+inline void _llk_pack_fast_tilize_mop_config_()
 {
-    // UNPACR instructions are used with unit_dim 1 and 2 and SKIP instructions are used with unit_dim 3
     ckernel_unpack_template tmp = ckernel_unpack_template(
         false,
         false,
@@ -487,7 +486,9 @@ inline void _llk_pack_fast_tilize_init_(
 
     _llk_pack_fast_tilize_addrmod_config_(unit_dim);
 
-    _llk_pack_fast_tilize_mop_config_(unit_dim);
+    // UNPACR instructions are used with unit_dim 1 and 2 and SKIP instructions are used with unit_dim 3
+    LLK_ASSERT(unit_dim == 1 || unit_dim == 2 || unit_dim == 3, "unit_dim must be 1, 2, or 3");
+    _llk_pack_fast_tilize_mop_config_();
 }
 
 template <DstSync Dst, bool is_fp32_dest_acc_en>
