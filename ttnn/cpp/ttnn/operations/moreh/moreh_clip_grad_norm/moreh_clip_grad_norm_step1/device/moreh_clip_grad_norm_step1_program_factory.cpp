@@ -148,11 +148,6 @@ tt::tt_metal::ProgramDescriptor MorehClipGradNormStep1Operation::ProgramFactory:
     ////////////////////////////////////////////////////////////////////////////
     //                      ComputeKernel SetUp
     ////////////////////////////////////////////////////////////////////////////
-    std::map<std::string, std::string> compute_defines_map{};
-    compute_defines_map["REDUCE_OP"] = "PoolType::SUM";
-    compute_defines_map["REDUCE_DIM"] = "ReduceDim::REDUCE_SCALAR";
-    KernelDescriptor::Defines compute_defines(compute_defines_map.begin(), compute_defines_map.end());
-
     const auto* const compute_kernel_file =
         "ttnn/cpp/ttnn/operations/moreh/moreh_clip_grad_norm/moreh_clip_grad_norm_step1/device/kernels/"
         "moreh_clip_grad_norm_step1_kernel.cpp";
@@ -161,7 +156,10 @@ tt::tt_metal::ProgramDescriptor MorehClipGradNormStep1Operation::ProgramFactory:
     compute_desc.kernel_source = compute_kernel_file;
     compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute_desc.core_ranges = core_group_1;
-    compute_desc.defines = std::move(compute_defines);
+    compute_desc.defines = KernelDescriptor::Defines{
+        {"REDUCE_OP", "PoolType::SUM"},
+        {"REDUCE_DIM", "ReduceDim::REDUCE_SCALAR"},
+    };
     compute_desc.config = ComputeConfigDescriptor{};
 
     ////////////////////////////////////////////////////////////////////////////
