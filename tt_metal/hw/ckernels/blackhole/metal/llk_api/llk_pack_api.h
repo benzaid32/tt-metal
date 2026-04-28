@@ -58,7 +58,6 @@ inline void llk_pack_hw_configure(std::uint32_t pack_output) {
         tile_c_dim,
         num_faces,
         partial_face,
-        false,  // narrow_tile,
         0 /*relu_config*/);
 }
 
@@ -79,7 +78,6 @@ inline void llk_pack_untilize_hw_configure(
         tile_c_dim,
         num_faces,
         partial_face,
-        false,  // narrow_tile,
         pack_params->relu_config.val);
 }
 
@@ -417,7 +415,6 @@ inline void llk_pack_reduce_config_v2(uint32_t icb_out) {
             tile_c_dim,
             num_faces,
             partial_face,
-            false,  // narrow_tile,
             relu_config.val);
     }
 

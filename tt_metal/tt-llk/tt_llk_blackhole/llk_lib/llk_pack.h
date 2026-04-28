@@ -353,12 +353,11 @@ inline void _llk_pack_hw_configure_(
     const std::uint32_t tile_c_dim  = TILE_C_DIM,
     const std::uint32_t num_faces   = 4,
     const bool partial_face         = false,
-    const bool narrow_tile          = false,
     const std::uint32_t relu_config = 0)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     configure_pack<is_fp32_dest_acc_en, untilize, tilize>(
-        pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, narrow_tile, relu_config);
+        pack_src_format, pack_dst_format, tile_size, face_r_dim, tile_c_dim, num_faces, partial_face, relu_config);
 }
 
 // TODO NC: Clean up as the part of tt-metal#34587

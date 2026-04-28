@@ -51,14 +51,13 @@ inline void eltwise_binary_configure_addrmod_custom()
  * @tparam math_fidelity: Math fidelity (LoFi, HiFi2, HiFi3, HiFi4) for controlling precision
  * @tparam binary_reuse_dest: Reuse destination as source type
  * @param num_faces: Number of faces to process (1, 2, or 4)
- * @param acc_to_dest: Accumulate to destination flag
  */
 template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity                   = MathFidelity::LoFi,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
-inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces, [[maybe_unused]] const std::uint32_t acc_to_dest)
+inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
     LLK_ASSERT(
