@@ -82,7 +82,7 @@ inline void _llk_pack_dest_init_()
 }
 
 template <bool mail2math = true, bool mail2pack = true>
-inline void _llk_pack_get_tile_(std::uint32_t tile_index, std::uint32_t *p_tile)
+inline void _llk_pack_get_tile_([[maybe_unused]] std::uint32_t tile_index, std::uint32_t *p_tile)
 {
     if constexpr (mail2pack)
     {

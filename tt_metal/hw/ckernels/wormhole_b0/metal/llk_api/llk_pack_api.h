@@ -111,13 +111,7 @@ inline void llk_pack_init(const std::uint32_t pack_output = 16, std::uint32_t nu
         pack_src_format[output_id], pack_dst_format[output_id], face_r_dim));
 
     _llk_pack_init_<untilize, zero_output>(
-        pack_dst_format[output_id],
-        pack_src_format[output_id],
-        face_r_dim,
-        num_faces,
-        partial_face,
-        narrow_tile,
-        num_tiles);
+        pack_dst_format[output_id], face_r_dim, num_faces, partial_face, narrow_tile, num_tiles);
 }
 
 template <bool out_of_order_output, bool untilize>
@@ -390,8 +384,8 @@ inline void llk_pack_dest_init(const std::uint32_t pack_output = 16) {
 }
 
 template <bool mail2math = true, bool mail2pack = true>
-inline void llk_pack_get_tile(std::uint32_t output, std::uint32_t tile_index, std::uint32_t* p_tile) {
-    _llk_pack_get_tile_<mail2math, mail2pack>(tile_index, p_tile);
+inline void llk_pack_get_tile(std::uint32_t output, std::uint32_t* p_tile) {
+    _llk_pack_get_tile_<mail2math, mail2pack>(p_tile);
 }
 
 template <bool mail2math = true, bool mail2pack = true>

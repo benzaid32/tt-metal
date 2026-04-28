@@ -48,8 +48,8 @@ inline void llk_math_pack_sync_init() {
 }
 
 template <bool mail2math = true, bool mail2pack = true>
-inline void llk_math_get_tile(std::uint32_t operand, std::uint32_t tile_index, std::uint32_t* p_tile) {
-    _llk_math_get_tile_<mail2math, mail2pack>(tile_index, p_tile);
+inline void llk_math_get_tile(std::uint32_t operand, std::uint32_t* p_tile) {
+    _llk_math_get_tile_<mail2math, mail2pack>(p_tile);
 }
 
 template <bool mail2math = true, bool mail2pack = true>
