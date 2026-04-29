@@ -177,22 +177,18 @@ tt::tt_metal::ProgramDescriptor MorehBiasAddBackwardOperation::SingleCoreProgram
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    reader_desc.runtime_args.emplace_back(
+    reader_desc.emplace_runtime_args(
         core,
-        KernelDescriptor::CoreRuntimeArgs{
-            output_grad.buffer()->address(),
-            num_tiles,
-            0u,
-            mask_h,
-            mask_w,
-            static_cast<uint32_t>(do_mask_h),
-            static_cast<uint32_t>(do_mask_w)});
-    writer_desc.runtime_args.emplace_back(
-        core, KernelDescriptor::CoreRuntimeArgs{bias_grad.buffer()->address(), 1u, 0u});
-    compute_desc.runtime_args.emplace_back(
-        core,
-        KernelDescriptor::CoreRuntimeArgs{
-            batch_num, Ht, Wt, static_cast<uint32_t>(do_mask_h), static_cast<uint32_t>(do_mask_w)});
+        {output_grad.buffer(),
+         num_tiles,
+         0u,
+         mask_h,
+         mask_w,
+         static_cast<uint32_t>(do_mask_h),
+         static_cast<uint32_t>(do_mask_w)});
+    writer_desc.emplace_runtime_args(core, {bias_grad.buffer(), 1u, 0u});
+    compute_desc.emplace_runtime_args(
+        core, {batch_num, Ht, Wt, static_cast<uint32_t>(do_mask_h), static_cast<uint32_t>(do_mask_w)});
 
     desc.kernels.push_back(std::move(reader_desc));
     desc.kernels.push_back(std::move(writer_desc));

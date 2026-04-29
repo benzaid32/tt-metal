@@ -186,8 +186,8 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumNCFactory::create_des
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -200,19 +200,17 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumNCFactory::create_des
             TT_THROW("Core not in specified core ranges.");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                static_cast<uint32_t>(num_reduce_input_tile),
-                num_tiles_per_core,
-                tile_offset,
-                static_cast<uint32_t>(dim),
-                reduce_tile_size,
-                inner_tile_size});
+            {input_buf,
+             static_cast<uint32_t>(num_reduce_input_tile),
+             num_tiles_per_core,
+             tile_offset,
+             static_cast<uint32_t>(dim),
+             reduce_tile_size,
+             inner_tile_size});
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{output_addr, num_tiles_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {output_buf, num_tiles_per_core, tile_offset});
 
         tile_offset += num_tiles_per_core;
     }

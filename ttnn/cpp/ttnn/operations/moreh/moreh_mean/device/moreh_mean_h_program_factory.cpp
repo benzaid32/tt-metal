@@ -197,8 +197,8 @@ tt::tt_metal::ProgramDescriptor MorehMeanOperation::MorehMeanHFactory::create_de
     }
 
     // ---- Runtime args per core ----
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
         CoreCoord core = {i / core_h, i % core_h};
         uint32_t units_per_core = 0;
@@ -209,13 +209,11 @@ tt::tt_metal::ProgramDescriptor MorehMeanOperation::MorehMeanHFactory::create_de
         } else {
             TT_ASSERT(false, "Core not in specified core ranges");
         }
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr, (tile_offset / Wt * HtWt) + (tile_offset % Wt), tile_offset % Wt, units_per_core, mask_h});
+            {input_buf, (tile_offset / Wt * HtWt) + (tile_offset % Wt), tile_offset % Wt, units_per_core, mask_h});
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{output_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {output_buf, units_per_core, tile_offset});
 
         tile_offset += units_per_core;
     }

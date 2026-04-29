@@ -201,17 +201,17 @@ tt::tt_metal::ProgramDescriptor MorehAdamOperation::create_descriptor(
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const auto param_in_addr = param_in.buffer()->address();
-    const auto grad_addr = grad.buffer()->address();
-    const auto exp_avg_in_addr = exp_avg_in.buffer()->address();
-    const auto exp_avg_sq_in_addr = exp_avg_sq_in.buffer()->address();
+    auto* const param_in_buf = param_in.buffer();
+    auto* const grad_buf = grad.buffer();
+    auto* const exp_avg_in_buf = exp_avg_in.buffer();
+    auto* const exp_avg_sq_in_buf = exp_avg_sq_in.buffer();
     const auto max_exp_avg_sq_in_addr =
-        max_exp_avg_sq_in.has_value() ? max_exp_avg_sq_in.value().buffer()->address() : 0;
+        max_exp_avg_sq_in.has_value() ? max_exp_avg_sq_in.value().buffer()->address() : 0u;
 
-    const auto param_out_addr = param_out.buffer()->address();
-    const auto exp_avg_out_addr = exp_avg_out.buffer()->address();
-    const auto exp_avg_sq_out_addr = exp_avg_sq_out.buffer()->address();
-    const auto max_exp_avg_sq_out_addr = max_exp_avg_sq_out.has_value() ? max_exp_avg_sq_out->buffer()->address() : 0;
+    auto* const param_out_buf = param_out.buffer();
+    auto* const exp_avg_out_buf = exp_avg_out.buffer();
+    auto* const exp_avg_sq_out_buf = exp_avg_sq_out.buffer();
+    const auto max_exp_avg_sq_out_addr = max_exp_avg_sq_out.has_value() ? max_exp_avg_sq_out->buffer()->address() : 0u;
 
     const uint32_t u_lr = std::bit_cast<uint32_t>(lr);
     const uint32_t u_beta1 = std::bit_cast<uint32_t>(beta1);
@@ -231,38 +231,36 @@ tt::tt_metal::ProgramDescriptor MorehAdamOperation::create_descriptor(
             TT_THROW("Core not in specified core ranges.");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                param_in_addr,
-                grad_addr,
-                exp_avg_in_addr,
-                exp_avg_sq_in_addr,
-                max_exp_avg_sq_in_addr,
-                u_lr,
-                u_beta1,
-                u_beta2,
-                u_eps,
-                u_weight_decay,
-                step,
-                static_cast<uint32_t>(amsgrad),
-                num_tiles_per_core,
-                tile_offset});
+            {param_in_buf,
+             grad_buf,
+             exp_avg_in_buf,
+             exp_avg_sq_in_buf,
+             max_exp_avg_sq_in_addr,
+             u_lr,
+             u_beta1,
+             u_beta2,
+             u_eps,
+             u_weight_decay,
+             step,
+             static_cast<uint32_t>(amsgrad),
+             num_tiles_per_core,
+             tile_offset});
 
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                param_out_addr,
-                exp_avg_out_addr,
-                exp_avg_sq_out_addr,
-                max_exp_avg_sq_out_addr,
-                num_tiles_per_core,
-                tile_offset});
+            {param_out_buf,
+             exp_avg_out_buf,
+             exp_avg_sq_out_buf,
+             max_exp_avg_sq_out_addr,
+             num_tiles_per_core,
+             tile_offset});
 
         if (core_group_1.contains(core)) {
-            compute_desc_1.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{step});
+            compute_desc_1.emplace_runtime_args(core, {step});
         } else if (core_group_2.contains(core)) {
-            compute_desc_2.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{step});
+            compute_desc_2.emplace_runtime_args(core, {step});
         } else {
             TT_THROW("Core not in specified core ranges.");
         }

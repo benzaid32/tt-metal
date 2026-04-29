@@ -199,8 +199,8 @@ tt::tt_metal::ProgramDescriptor MorehBiasAddBackwardOperation::MultiCoreProgramF
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const uint32_t output_grad_addr = output_grad.buffer()->address();
-    const uint32_t bias_grad_addr = bias_grad.buffer()->address();
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const bias_grad_buf = bias_grad.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -214,41 +214,37 @@ tt::tt_metal::ProgramDescriptor MorehBiasAddBackwardOperation::MultiCoreProgramF
         }
 
         bool core_has_last_wt = (tile_offset + num_cols_per_core == Wt) ? (true) : (false);
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_grad_addr,
-                num_tiles,
-                Wt,
-                num_cols_per_core,
-                tile_offset,
-                mask_h,
-                mask_w,
-                static_cast<uint32_t>(do_mask_h),
-                static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
+            {output_grad_buf,
+             num_tiles,
+             Wt,
+             num_cols_per_core,
+             tile_offset,
+             mask_h,
+             mask_w,
+             static_cast<uint32_t>(do_mask_h),
+             static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{bias_grad_addr, num_cols_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {bias_grad_buf, num_cols_per_core, tile_offset});
 
         if (core_group_1.contains(core)) {
-            compute_desc_1.runtime_args.emplace_back(
+            compute_desc_1.emplace_runtime_args(
                 core,
-                KernelDescriptor::CoreRuntimeArgs{
-                    batch_num,
-                    Ht,
-                    num_cols_per_core,  // Wt_per_core
-                    static_cast<uint32_t>(do_mask_h),
-                    static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
+                {batch_num,
+                 Ht,
+                 num_cols_per_core,  // Wt_per_core
+                 static_cast<uint32_t>(do_mask_h),
+                 static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
         } else if (core_group_2.contains(core)) {
             TT_ASSERT(has_core_group_2);
-            compute_desc_2.runtime_args.emplace_back(
+            compute_desc_2.emplace_runtime_args(
                 core,
-                KernelDescriptor::CoreRuntimeArgs{
-                    batch_num,
-                    Ht,
-                    num_cols_per_core,  // Wt_per_core
-                    static_cast<uint32_t>(do_mask_h),
-                    static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
+                {batch_num,
+                 Ht,
+                 num_cols_per_core,  // Wt_per_core
+                 static_cast<uint32_t>(do_mask_h),
+                 static_cast<uint32_t>(do_mask_w && core_has_last_wt)});
         } else {
             TT_ASSERT(false, "Core not in specified core ranges.");
         }

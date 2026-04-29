@@ -56,7 +56,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_2d(
 
     // input_grad: (N, C)
     auto input_grad_shape = input_grad.padded_shape();
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     const bool weight_has_value = weight.has_value();
     const bool divisor_has_value = divisor.has_value();
@@ -193,14 +193,14 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_2d(
         };
     }
 
-    const auto target_addr = target.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0;
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0u;
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
-    auto element_size = weight_has_value ? weight.value().element_size() : 0;
+    uint32_t element_size = weight_has_value ? weight.value().element_size() : 0;
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
         CoreCoord core = {i / core_h, i % core_h};
@@ -213,11 +213,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_2d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 divisor_addr,
                 ignore_index,
@@ -228,8 +228,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_2d(
                 element_size,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         // compute
         const KernelDescriptor::CoreRuntimeArgs compute_runtime_args{units_per_core, tile_offset};
@@ -268,10 +267,10 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_3d(
 
     // input_grad: (N, C, W)
     auto input_grad_shape = input_grad.padded_shape();
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     auto target_shape = target.padded_shape();
-    auto num_inner_tile = target_shape[-1] / tt::constants::TILE_WIDTH;
+    uint32_t num_inner_tile = target_shape[-1] / tt::constants::TILE_WIDTH;
 
     const bool weight_has_value = weight.has_value();
     const bool divisor_has_value = divisor.has_value();
@@ -406,14 +405,14 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_3d(
         };
     }
 
-    const auto target_addr = target.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0;
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0u;
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
-    auto element_size = weight_has_value ? weight.value().element_size() : 0;
+    uint32_t element_size = weight_has_value ? weight.value().element_size() : 0;
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
         CoreCoord core = {i / core_h, i % core_h};
@@ -426,11 +425,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_3d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 divisor_addr,
                 ignore_index,
@@ -442,8 +441,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_3d(
                 element_size,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         // compute
         const KernelDescriptor::CoreRuntimeArgs compute_runtime_args{units_per_core, tile_offset};
@@ -481,13 +479,13 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_4d(
     // split work
     auto input_grad_shape = input_grad.padded_shape();
     auto N = input_grad_shape[0];
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     auto H = input_grad_shape[-2];
     auto W = input_grad_shape[-1];
     auto Ht = H / tt::constants::TILE_HEIGHT;
     auto Wt = W / tt::constants::TILE_WIDTH;
-    auto num_inner_tile = target.physical_volume() / N / tt::constants::TILE_HEIGHT / tt::constants::TILE_WIDTH;
+    uint32_t num_inner_tile = target.physical_volume() / N / tt::constants::TILE_HEIGHT / tt::constants::TILE_WIDTH;
 
     const bool weight_has_value = weight.has_value();
     const bool divisor_has_value = divisor.has_value();
@@ -622,14 +620,14 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_4d(
         };
     }
 
-    const auto target_addr = target.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0;
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    const auto divisor_addr = divisor_has_value ? divisor.value().buffer()->address() : 0u;
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
-    auto element_size = weight_has_value ? weight.value().element_size() : 0;
+    uint32_t element_size = weight_has_value ? weight.value().element_size() : 0;
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
         CoreCoord core = {i / core_h, i % core_h};
@@ -642,11 +640,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_4d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 divisor_addr,
                 ignore_index,
@@ -658,8 +656,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_backward_impl_4d(
                 element_size,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         // compute
         const KernelDescriptor::CoreRuntimeArgs compute_runtime_args{units_per_core, tile_offset};

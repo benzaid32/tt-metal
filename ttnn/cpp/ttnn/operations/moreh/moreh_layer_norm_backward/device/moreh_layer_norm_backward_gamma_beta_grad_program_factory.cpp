@@ -240,13 +240,13 @@ MorehLayerNormBackwardGammaBetaGradOperation::MorehLayerNormBackwardGammaBetaGra
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto input_addr = input.buffer()->address();
-    const auto mean_addr = mean.buffer()->address();
-    const auto rstd_addr = rstd.buffer()->address();
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const input_buf = input.buffer();
+    auto* const mean_buf = mean.buffer();
+    auto* const rstd_buf = rstd.buffer();
 
-    const auto gamma_grad_addr = gamma_grad_has_value ? gamma_grad.value().buffer()->address() : 0;
-    const auto beta_grad_addr = beta_grad_has_value ? beta_grad.value().buffer()->address() : 0;
+    const auto gamma_grad_addr = gamma_grad_has_value ? gamma_grad.value().buffer()->address() : 0u;
+    const auto beta_grad_addr = beta_grad_has_value ? beta_grad.value().buffer()->address() : 0u;
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -260,24 +260,22 @@ MorehLayerNormBackwardGammaBetaGradOperation::MorehLayerNormBackwardGammaBetaGra
             TT_THROW("Core not in specified core ranges.");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_grad_addr,
-                input_addr,
-                mean_addr,
-                rstd_addr,
-                num_cols_per_core,
-                num_outer,
-                num_inner,
-                tile_offset,
-                mask_h,
-                normalized_dims,
-                mean_rstd_height,
-                mean_rstd_width});
+            {output_grad_buf,
+             input_buf,
+             mean_buf,
+             rstd_buf,
+             num_cols_per_core,
+             num_outer,
+             num_inner,
+             tile_offset,
+             mask_h,
+             normalized_dims,
+             mean_rstd_height,
+             mean_rstd_width});
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{gamma_grad_addr, beta_grad_addr, num_cols_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {gamma_grad_addr, beta_grad_addr, num_cols_per_core, tile_offset});
 
         tile_offset += num_cols_per_core;
     }

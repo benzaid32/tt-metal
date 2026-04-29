@@ -234,7 +234,7 @@ tt::tt_metal::ProgramDescriptor MorehSumBackwardOperation::ProgramFactory::creat
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
     const uint32_t output_grad_addr = output_grad.buffer()->address();
-    const uint32_t input_grad_addr = input_grad.buffer()->address();
+    auto* const input_grad_buf = input_grad.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -258,8 +258,7 @@ tt::tt_metal::ProgramDescriptor MorehSumBackwardOperation::ProgramFactory::creat
         reader_desc.runtime_args.emplace_back(
             core, KernelDescriptor::CoreRuntimeArgs(reader_rt_args.begin(), reader_rt_args.end()));
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, num_tiles_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, num_tiles_per_core, tile_offset});
 
         tile_offset += num_tiles_per_core;
     }

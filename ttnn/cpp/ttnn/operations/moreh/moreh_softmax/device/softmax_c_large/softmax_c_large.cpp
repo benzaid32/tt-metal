@@ -225,15 +225,11 @@ tt::tt_metal::ProgramDescriptor MorehSoftmaxOperation::MorehSoftmaxCLargeFactory
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input.buffer()->address(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
+        reader_desc.emplace_runtime_args(
+            core, {input.buffer(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
 
-        writer_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output.buffer()->address(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
+        writer_desc.emplace_runtime_args(
+            core, {output.buffer(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
 
         tile_offset += num_tiles_per_core;
     }

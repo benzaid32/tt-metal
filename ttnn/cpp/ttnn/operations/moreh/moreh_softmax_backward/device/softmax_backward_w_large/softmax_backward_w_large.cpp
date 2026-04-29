@@ -246,20 +246,17 @@ tt::tt_metal::ProgramDescriptor MorehSoftmaxBackwardOperation::MorehSoftmaxBackw
         if (mask_w == 0) {
             mask_w = tt::constants::TILE_WIDTH;
         }
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output.buffer()->address(),
-                output_grad.buffer()->address(),
-                num_tiles_per_core,
-                tile_offset,
-                Wt,
-                std::bit_cast<uint32_t>(scaler),
-                mask_w});
+            {output.buffer(),
+             output_grad.buffer(),
+             num_tiles_per_core,
+             tile_offset,
+             Wt,
+             std::bit_cast<uint32_t>(scaler),
+             mask_w});
 
-        writer_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{input_grad.buffer()->address(), num_tiles_per_core, tile_offset, Wt});
+        writer_desc.emplace_runtime_args(core, {input_grad.buffer(), num_tiles_per_core, tile_offset, Wt});
 
         tile_offset += num_tiles_per_core * Wt;
     }

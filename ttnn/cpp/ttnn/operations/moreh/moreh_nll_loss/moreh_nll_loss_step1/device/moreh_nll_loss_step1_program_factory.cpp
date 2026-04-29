@@ -180,9 +180,9 @@ tt::tt_metal::ProgramDescriptor MorehNllLossStep1DeviceOperation::Factory::creat
     writer_desc.defines = std::move(writer_defines);
     writer_desc.config = WriterConfigDescriptor{};
 
-    const auto target_addr = target.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto output_addr = output.buffer()->address();
+    auto* const target_buf = target.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    auto* const output_buf = output.buffer();
 
     // Set Runtime Args
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
@@ -198,10 +198,10 @@ tt::tt_metal::ProgramDescriptor MorehNllLossStep1DeviceOperation::Factory::creat
 
         uint32_t element_size = weight_has_value ? weight.value().element_size() : 0;
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
+            {
+                target_buf,
                 weight_addr,
                 static_cast<uint32_t>(ignore_index),
                 num_units_per_core,
@@ -212,8 +212,7 @@ tt::tt_metal::ProgramDescriptor MorehNllLossStep1DeviceOperation::Factory::creat
                 target.element_size(),
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{output_addr, num_units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {output_buf, num_units_per_core, tile_offset});
 
         tile_offset += num_units_per_core;
     }

@@ -210,8 +210,8 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumWIntFactory::create_d
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
     uint32_t out_dim_divider{Wt};
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -226,18 +226,17 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumWIntFactory::create_d
 
         uint32_t num_tensor_tiles_per_core{num_rows_per_core * Wt};
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                num_tensor_tiles_per_core,
-                tile_offset,  // tile index of row to start reading from
-                mask_w});
+            {input_buf,
+             num_tensor_tiles_per_core,
+             tile_offset,  // tile index of row to start reading from
+             mask_w});
 
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_addr,
+            {
+                output_buf,
                 num_tensor_tiles_per_core / out_dim_divider,  // number of tiles to write
                 tile_offset / out_dim_divider                 // output tile start index
             });

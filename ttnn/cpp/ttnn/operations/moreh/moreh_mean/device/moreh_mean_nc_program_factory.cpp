@@ -172,37 +172,33 @@ tt::tt_metal::ProgramDescriptor MorehMeanOperation::MorehMeanNCFactory::create_d
     }
 
     // ---- Runtime args per core ----
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / core_h, i % core_h};
 
         uint32_t units_per_core;
         if (core_group_1.contains(core)) {
             units_per_core = units_per_core_group_1;
-            compute_desc_1.runtime_args.emplace_back(
-                core, KernelDescriptor::CoreRuntimeArgs{static_cast<uint32_t>(num_reduce_input_tile), units_per_core});
+            compute_desc_1.emplace_runtime_args(core, {static_cast<uint32_t>(num_reduce_input_tile), units_per_core});
         } else if (core_group_2.contains(core)) {
             units_per_core = units_per_core_group_2;
-            compute_desc_2.runtime_args.emplace_back(
-                core, KernelDescriptor::CoreRuntimeArgs{static_cast<uint32_t>(num_reduce_input_tile), units_per_core});
+            compute_desc_2.emplace_runtime_args(core, {static_cast<uint32_t>(num_reduce_input_tile), units_per_core});
         } else {
             TT_THROW("Core not in specified core ranges.");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                static_cast<uint32_t>(num_reduce_input_tile),
-                units_per_core,
-                static_cast<uint32_t>(input_tile_stride),
-                tile_offset,
-                static_cast<uint32_t>(HtWt),
-                inner_size});
+            {input_buf,
+             static_cast<uint32_t>(num_reduce_input_tile),
+             units_per_core,
+             static_cast<uint32_t>(input_tile_stride),
+             tile_offset,
+             static_cast<uint32_t>(HtWt),
+             inner_size});
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{output_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {output_buf, units_per_core, tile_offset});
 
         tile_offset += units_per_core;
     }

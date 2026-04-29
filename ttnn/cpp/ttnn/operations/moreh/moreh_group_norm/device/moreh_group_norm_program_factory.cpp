@@ -277,14 +277,14 @@ tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const auto input_addr = input.buffer()->address();
+    auto* const input_buf = input.buffer();
 
-    const auto output_addr = output.buffer()->address();
-    const auto mean_addr = mean_has_value ? mean.value().buffer()->address() : 0;
-    const auto rstd_addr = rstd_has_value ? rstd.value().buffer()->address() : 0;
+    auto* const output_buf = output.buffer();
+    const auto mean_addr = mean_has_value ? mean.value().buffer()->address() : 0u;
+    const auto rstd_addr = rstd_has_value ? rstd.value().buffer()->address() : 0u;
 
-    const auto gamma_addr = gamma_has_value ? gamma.value().buffer()->address() : 0;
-    const auto beta_addr = beta_has_value ? beta.value().buffer()->address() : 0;
+    const auto gamma_addr = gamma_has_value ? gamma.value().buffer()->address() : 0u;
+    const auto beta_addr = beta_has_value ? beta.value().buffer()->address() : 0u;
 
     const uint32_t scaler_bits = std::bit_cast<uint32_t>(scaler);
     const uint32_t eps_bits = std::bit_cast<uint32_t>(eps);
@@ -302,10 +302,10 @@ tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::
         }
 
         // reader
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
+            {
+                input_buf,
                 gamma_addr,
                 beta_addr,
                 scaler_bits,
@@ -320,10 +320,10 @@ tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::
             });
 
         // writer
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_addr,
+            {
+                output_buf,
                 mean_addr,
                 rstd_addr,
                 tile_offset,

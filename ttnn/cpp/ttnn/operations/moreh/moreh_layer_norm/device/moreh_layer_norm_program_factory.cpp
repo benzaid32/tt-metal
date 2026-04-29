@@ -352,13 +352,13 @@ tt::tt_metal::ProgramDescriptor MorehLayerNormOperation::ProgramFactory::create_
 
     const uint32_t e_u = std::bit_cast<uint32_t>(eps);  // epsilon
 
-    const auto input_addr = input.buffer()->address();
-    const auto output_addr = output->buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output->buffer();
 
-    const auto gamma_addr = gamma_has_value ? gamma.value().buffer()->address() : 0;
-    const auto beta_addr = beta_has_value ? beta.value().buffer()->address() : 0;
-    const auto mean_addr = mean_has_value ? mean.value().buffer()->address() : 0;
-    const auto rstd_addr = rstd_has_value ? rstd.value().buffer()->address() : 0;
+    const auto gamma_addr = gamma_has_value ? gamma.value().buffer()->address() : 0u;
+    const auto beta_addr = beta_has_value ? beta.value().buffer()->address() : 0u;
+    const auto mean_addr = mean_has_value ? mean.value().buffer()->address() : 0u;
+    const auto rstd_addr = rstd_has_value ? rstd.value().buffer()->address() : 0u;
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -372,32 +372,30 @@ tt::tt_metal::ProgramDescriptor MorehLayerNormOperation::ProgramFactory::create_
             TT_THROW("Core not in specified core ranges.");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                gamma_addr,
-                beta_addr,
-                num_rows_per_core,
-                num_inner,
-                tile_offset,
-                scaler_u,
-                e_u,
-                mask_h,
-                mask_w});
+            {input_buf,
+             gamma_addr,
+             beta_addr,
+             num_rows_per_core,
+             num_inner,
+             tile_offset,
+             scaler_u,
+             e_u,
+             mask_h,
+             mask_w});
 
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_addr,
-                mean_addr,
-                rstd_addr,
-                num_rows_per_core,
-                num_inner,
-                tile_offset,
-                mean_rstd_height,
-                mean_rstd_width,
-                normalized_dims});
+            {output_buf,
+             mean_addr,
+             rstd_addr,
+             num_rows_per_core,
+             num_inner,
+             tile_offset,
+             mean_rstd_height,
+             mean_rstd_width,
+             normalized_dims});
 
         tile_offset += num_rows_per_core * num_inner;
     }

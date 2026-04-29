@@ -216,21 +216,18 @@ tt::tt_metal::ProgramDescriptor MorehSoftmaxBackwardOperation::MorehSoftmaxBackw
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output.buffer()->address(),
-                output_grad.buffer()->address(),
-                num_tiles_per_core,
-                tile_offset,
-                outer_stride,
-                inner_size,
-                dim_size});
+            {output.buffer(),
+             output_grad.buffer(),
+             num_tiles_per_core,
+             tile_offset,
+             outer_stride,
+             inner_size,
+             dim_size});
 
-        writer_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_grad.buffer()->address(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
+        writer_desc.emplace_runtime_args(
+            core, {input_grad.buffer(), num_tiles_per_core, tile_offset, outer_stride, inner_size, dim_size});
 
         tile_offset += num_tiles_per_core;
     }

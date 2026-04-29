@@ -335,7 +335,7 @@ tt::tt_metal::ProgramDescriptor MorehNormBackwardOperation::ProgramFactory::crea
     const uint32_t input_addr = input.buffer()->address();
     const uint32_t output_addr = output.buffer()->address();
     const uint32_t output_grad_addr = output_grad.buffer()->address();
-    const uint32_t input_grad_addr = input_grad.buffer()->address();
+    auto* const input_grad_buf = input_grad.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
@@ -364,10 +364,10 @@ tt::tt_metal::ProgramDescriptor MorehNormBackwardOperation::ProgramFactory::crea
         reader_desc.runtime_args.emplace_back(core, std::move(reader_rt_args));
 
         // writer
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_grad_addr,
+            {
+                input_grad_buf,
                 num_tiles_per_core,
                 tile_offset,
             });

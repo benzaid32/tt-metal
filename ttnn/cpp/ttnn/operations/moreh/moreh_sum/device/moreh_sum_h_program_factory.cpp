@@ -221,8 +221,8 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumHFactory::create_desc
     }
 
     // ---- Runtime args per core ----
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, num_cols_read = 0; i < num_cores; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
         uint32_t num_cols_per_core = 0;
@@ -233,19 +233,18 @@ tt::tt_metal::ProgramDescriptor MorehSumOperation::MorehSumHFactory::create_desc
         } else {
             TT_ASSERT(false, "Core not in specified core ranges");
         }
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                (num_cols_read / Wt * HtWt) + (num_cols_read % Wt),
-                num_cols_read % Wt,
-                num_cols_per_core,
-                mask_h});
+            {input_buf,
+             (num_cols_read / Wt * HtWt) + (num_cols_read % Wt),
+             num_cols_read % Wt,
+             num_cols_per_core,
+             mask_h});
 
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_addr,
+            {
+                output_buf,
                 num_cols_per_core,  // number of tiles to write
                 num_cols_read       // output tile start index
             });

@@ -184,11 +184,11 @@ tt::tt_metal::ProgramDescriptor MorehGetItemOperation::MorehGetItemRmFactory::cr
         CoreCoord core = {(i / core_h) + core_x_offset, (i % core_h) + core_y_offset};
         uint32_t num_units_per_core = i < g1_numcores ? num_units_per_core_group_1 : num_units_per_core_group_2;
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
+            {
                 // buffers
-                input_5d.buffer()->address(),
+                input_5d.buffer(),
                 index_info[0].address,
                 index_info[1].address,
                 index_info[2].address,
@@ -235,11 +235,11 @@ tt::tt_metal::ProgramDescriptor MorehGetItemOperation::MorehGetItemRmFactory::cr
                 input_unit_size,
             });
 
-        writer_desc.runtime_args.emplace_back(
+        writer_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
+            {
                 // buffer
-                output.buffer()->address(),
+                output.buffer(),
 
                 // output
                 output_unit_size,

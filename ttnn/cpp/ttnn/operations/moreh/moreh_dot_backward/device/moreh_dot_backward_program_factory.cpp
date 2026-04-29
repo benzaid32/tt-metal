@@ -100,16 +100,15 @@ tt::tt_metal::ProgramDescriptor MorehDotBackwardOperation::SingleCore::create_de
     reader_desc.core_ranges = core_range;
     reader_desc.compile_time_args = std::move(reader_compile_time_args);
     reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.runtime_args.emplace_back(
+    reader_desc.emplace_runtime_args(
         core,
-        KernelDescriptor::CoreRuntimeArgs{
-            static_cast<uint32_t>(has_input_grad),
-            static_cast<uint32_t>(has_other_grad),
-            src0_buffer->address(),
-            src1_buffer->address(),
-            src2_buffer->address(),
-            num_tiles,
-            0});
+        {static_cast<uint32_t>(has_input_grad),
+         static_cast<uint32_t>(has_other_grad),
+         src0_buffer,
+         src1_buffer,
+         src2_buffer,
+         num_tiles,
+         0u});
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source =
@@ -118,15 +117,14 @@ tt::tt_metal::ProgramDescriptor MorehDotBackwardOperation::SingleCore::create_de
     writer_desc.core_ranges = core_range;
     writer_desc.compile_time_args = std::move(writer_compile_time_args);
     writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.emplace_back(
+    writer_desc.emplace_runtime_args(
         core,
-        KernelDescriptor::CoreRuntimeArgs{
-            static_cast<uint32_t>(has_input_grad),
-            static_cast<uint32_t>(has_other_grad),
-            dst0_address,
-            dst1_address,
-            num_tiles,
-            0});
+        {static_cast<uint32_t>(has_input_grad),
+         static_cast<uint32_t>(has_other_grad),
+         dst0_address,
+         dst1_address,
+         num_tiles,
+         0u});
 
     // ---- Compute kernel ----
     KernelDescriptor compute_desc;
@@ -136,10 +134,8 @@ tt::tt_metal::ProgramDescriptor MorehDotBackwardOperation::SingleCore::create_de
     compute_desc.core_ranges = core_range;
     compute_desc.compile_time_args = {};
     compute_desc.config = ComputeConfigDescriptor{};
-    compute_desc.runtime_args.emplace_back(
-        core,
-        KernelDescriptor::CoreRuntimeArgs{
-            static_cast<uint32_t>(has_input_grad), static_cast<uint32_t>(has_other_grad), num_tiles});
+    compute_desc.emplace_runtime_args(
+        core, {static_cast<uint32_t>(has_input_grad), static_cast<uint32_t>(has_other_grad), num_tiles});
 
     desc.kernels.push_back(std::move(reader_desc));
     desc.kernels.push_back(std::move(writer_desc));

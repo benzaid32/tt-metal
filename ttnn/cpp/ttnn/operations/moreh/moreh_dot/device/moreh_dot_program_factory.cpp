@@ -82,10 +82,7 @@ tt::tt_metal::ProgramDescriptor MorehDotOperation::SingleCore::create_descriptor
     reader_desc.core_ranges = core_range;
     reader_desc.compile_time_args = std::move(reader_compile_time_args);
     reader_desc.config = ReaderConfigDescriptor{};
-    reader_desc.runtime_args.emplace_back(
-        core,
-        KernelDescriptor::CoreRuntimeArgs{
-            src0_buffer->address(), src1_buffer->address(), num_tiles, 0, mask_h, mask_w});
+    reader_desc.emplace_runtime_args(core, {src0_buffer, src1_buffer, num_tiles, 0u, mask_h, mask_w});
 
     // ---- Writer kernel ----
     KernelDescriptor::CompileTimeArgs writer_compile_time_args = {static_cast<uint32_t>(CBIndex::c_16)};
@@ -97,7 +94,7 @@ tt::tt_metal::ProgramDescriptor MorehDotOperation::SingleCore::create_descriptor
     writer_desc.core_ranges = core_range;
     writer_desc.compile_time_args = std::move(writer_compile_time_args);
     writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{output.buffer()->address(), 1, 0});
+    writer_desc.emplace_runtime_args(core, {output.buffer(), 1u, 0u});
 
     // ---- Compute kernel ----
     KernelDescriptor::Defines compute_defines = {
@@ -116,7 +113,7 @@ tt::tt_metal::ProgramDescriptor MorehDotOperation::SingleCore::create_descriptor
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .math_approx_mode = math_approx_mode,
     };
-    compute_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{num_tiles, 1});
+    compute_desc.emplace_runtime_args(core, {num_tiles, 1u});
 
     desc.kernels.push_back(std::move(reader_desc));
     desc.kernels.push_back(std::move(writer_desc));

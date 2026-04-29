@@ -207,25 +207,25 @@ tt::tt_metal::ProgramDescriptor MorehNormOperation::ProgramFactoryNCOther::creat
     ////////////////////////////////////////////////////////////////////////////
     //                      RuntimeArgs SetUp
     ////////////////////////////////////////////////////////////////////////////
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
+    auto* const input_buf = input.buffer();
+    auto* const output_buf = output.buffer();
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
 
         uint32_t num_output_tiles_per_core;
         if (core_group_1.contains(core)) {
             num_output_tiles_per_core = num_units_per_core_group_1;
-            compute_desc_1.runtime_args.emplace_back(
+            compute_desc_1.emplace_runtime_args(
                 core,
-                KernelDescriptor::CoreRuntimeArgs{
+                {
                     num_output_tiles_per_core,
                     static_cast<uint32_t>(num_reduced_tiles_along_dim),
                 });
         } else if (core_group_2.contains(core)) {
             num_output_tiles_per_core = num_units_per_core_group_2;
-            compute_desc_2.runtime_args.emplace_back(
+            compute_desc_2.emplace_runtime_args(
                 core,
-                KernelDescriptor::CoreRuntimeArgs{
+                {
                     num_output_tiles_per_core,
                     static_cast<uint32_t>(num_reduced_tiles_along_dim),
                 });
@@ -233,22 +233,19 @@ tt::tt_metal::ProgramDescriptor MorehNormOperation::ProgramFactoryNCOther::creat
             TT_THROW("Core not in specified core ranges.");
         }
         // reader
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                input_addr,
-                static_cast<uint32_t>(is_dram(input)),
-                num_output_tiles_per_core,
-                tile_offset,
-                outer_stride,
-                num_inner_tiles,
-                static_cast<uint32_t>(num_reduced_tiles_along_dim)});
+            {input_buf,
+             static_cast<uint32_t>(is_dram(input)),
+             num_output_tiles_per_core,
+             tile_offset,
+             outer_stride,
+             num_inner_tiles,
+             static_cast<uint32_t>(num_reduced_tiles_along_dim)});
 
         // writer
-        writer_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{
-                output_addr, static_cast<uint32_t>(is_dram(output)), num_output_tiles_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(
+            core, {output_buf, static_cast<uint32_t>(is_dram(output)), num_output_tiles_per_core, tile_offset});
 
         tile_offset += num_output_tiles_per_core;
     }

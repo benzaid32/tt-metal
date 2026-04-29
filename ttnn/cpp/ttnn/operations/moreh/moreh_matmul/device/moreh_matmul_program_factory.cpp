@@ -451,8 +451,8 @@ tt::tt_metal::ProgramDescriptor MorehMatmulOperation::MultiCoreProgramFactory::c
     ////////////////////////////////////////////////////////////////////////////
     const uint32_t input_addr = input.buffer()->address();
     const uint32_t other_addr = other.buffer()->address();
-    const uint32_t output_addr = output.buffer()->address();
-    const uint32_t bias_addr = bias.has_value() ? bias.value().buffer()->address() : 0;
+    auto* const output_buf = output.buffer();
+    const uint32_t bias_addr = bias.has_value() ? bias.value().buffer()->address() : 0u;
 
     for (uint32_t i = 0, num_tiles_written = 0; i < num_cores; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
@@ -494,8 +494,7 @@ tt::tt_metal::ProgramDescriptor MorehMatmulOperation::MultiCoreProgramFactory::c
         reader_desc.runtime_args.emplace_back(
             core, KernelDescriptor::CoreRuntimeArgs(reader_rt_args.begin(), reader_rt_args.end()));
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{output_addr, num_tiles_written, num_output_tiles_per_core});
+        writer_desc.emplace_runtime_args(core, {output_buf, num_tiles_written, num_output_tiles_per_core});
         num_tiles_written += num_output_tiles_per_core;
     }
 

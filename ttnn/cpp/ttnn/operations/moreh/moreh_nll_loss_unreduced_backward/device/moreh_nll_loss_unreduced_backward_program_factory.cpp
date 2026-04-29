@@ -55,7 +55,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_2d(
     // input_grad: (N, C)
     auto input_grad_shape = input_grad.padded_shape();
     auto N = input_grad_shape[0];
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     const bool weight_has_value = weight.has_value();
 
@@ -128,10 +128,10 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_2d(
     writer_desc.defines = std::move(writer_defines);
     writer_desc.config = WriterConfigDescriptor{};
 
-    const auto target_addr = target.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    auto* const output_grad_buf = output_grad.buffer();
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
@@ -145,11 +145,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_2d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 ignore_index,
                 units_per_core,
@@ -159,8 +159,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_2d(
                 Ct,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         tile_offset += units_per_core;
     }
@@ -182,7 +181,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_3d(
 
     // input_grad: (N, C, W)
     auto input_grad_shape = input_grad.padded_shape();
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     auto W = input_grad_shape[-1];
     auto Ct = channel_size / tt::constants::TILE_HEIGHT;
@@ -256,10 +255,10 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_3d(
     writer_desc.defines = std::move(writer_defines);
     writer_desc.config = WriterConfigDescriptor{};
 
-    const auto target_addr = target.buffer()->address();
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    auto* const output_grad_buf = output_grad.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
@@ -273,11 +272,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_3d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 ignore_index,
                 units_per_core,
@@ -287,8 +286,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_3d(
                 Wt,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         tile_offset += units_per_core;
     }
@@ -309,7 +307,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_4d(
     // split work
     auto input_grad_shape = input_grad.padded_shape();
     auto N = input_grad_shape[0];
-    auto channel_size = input_grad_shape[1];
+    uint32_t channel_size = input_grad_shape[1];
 
     auto Ct = tt::div_up(channel_size, tt::constants::TILE_WIDTH);
 
@@ -317,7 +315,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_4d(
     auto W = input_grad_shape[-1];
     auto Ht = H / tt::constants::TILE_HEIGHT;
     auto Wt = W / tt::constants::TILE_WIDTH;
-    auto num_inner_tile = target.physical_volume() / N / tt::constants::TILE_HEIGHT / tt::constants::TILE_WIDTH;
+    uint32_t num_inner_tile = target.physical_volume() / N / tt::constants::TILE_HEIGHT / tt::constants::TILE_WIDTH;
 
     const bool weight_has_value = weight.has_value();
 
@@ -387,10 +385,10 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_4d(
     writer_desc.defines = std::move(writer_defines);
     writer_desc.config = WriterConfigDescriptor{};
 
-    const auto target_addr = target.buffer()->address();
-    const auto output_grad_addr = output_grad.buffer()->address();
-    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0;
-    const auto input_grad_addr = input_grad.buffer()->address();
+    auto* const target_buf = target.buffer();
+    auto* const output_grad_buf = output_grad.buffer();
+    const auto weight_addr = weight_has_value ? weight.value().buffer()->address() : 0u;
+    auto* const input_grad_buf = input_grad.buffer();
 
     // Set Runtime Args
     for (uint32_t i = 0, tile_offset = 0; i < num_cores; i++) {
@@ -404,11 +402,11 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_4d(
             TT_THROW("Core not in specified core ranges");
         }
 
-        reader_desc.runtime_args.emplace_back(
+        reader_desc.emplace_runtime_args(
             core,
-            KernelDescriptor::CoreRuntimeArgs{
-                target_addr,
-                output_grad_addr,
+            {
+                target_buf,
+                output_grad_buf,
                 weight_addr,
                 ignore_index,
                 units_per_core,
@@ -418,8 +416,7 @@ tt::tt_metal::ProgramDescriptor moreh_nll_loss_unreduced_backward_impl_4d(
                 Ct,
             });
 
-        writer_desc.runtime_args.emplace_back(
-            core, KernelDescriptor::CoreRuntimeArgs{input_grad_addr, units_per_core, tile_offset});
+        writer_desc.emplace_runtime_args(core, {input_grad_buf, units_per_core, tile_offset});
 
         tile_offset += units_per_core;
     }
