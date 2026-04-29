@@ -316,10 +316,10 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
 
         if (out_sticks_this_core == 0) {
             // No work for this core
-            const KernelDescriptor::CoreRuntimeArgs no_work_args = {start_output_idx, 0, 0};
+            const KernelDescriptor::CoreRuntimeArgs no_work_args = {start_output_idx, 0u, 0u};
             reader_desc.runtime_args.emplace_back(core_coord, no_work_args);
             writer_desc.runtime_args.emplace_back(core_coord, no_work_args);
-            compute_desc.runtime_args.emplace_back(core_coord, KernelDescriptor::CoreRuntimeArgs{0});
+            compute_desc.emplace_runtime_args(core_coord, {0u});
             continue;
         }
 
@@ -338,7 +338,7 @@ ProgramDescriptor UpsampleBilinearProgramFactory::create_descriptor(
         const KernelDescriptor::CoreRuntimeArgs rw_args = {start_output_idx, min_input_offset, out_sticks_this_core};
         reader_desc.runtime_args.emplace_back(core_coord, rw_args);
         writer_desc.runtime_args.emplace_back(core_coord, rw_args);
-        compute_desc.runtime_args.emplace_back(core_coord, KernelDescriptor::CoreRuntimeArgs{out_sticks_this_core});
+        compute_desc.emplace_runtime_args(core_coord, {out_sticks_this_core});
 
         // Next core starts where this core ends
         start_output_idx += out_sticks_this_core;
