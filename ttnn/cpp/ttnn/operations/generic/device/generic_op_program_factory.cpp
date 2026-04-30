@@ -6,12 +6,102 @@
 #include <tt-metalium/program.hpp>
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/global_circular_buffer.hpp>
+#include <tt-metalium/program_descriptors.hpp>
 
 #include "generic_op_program_factory.hpp"
 
 namespace ttnn::operations::generic::program {
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::experimental;
+
+namespace {
+
+void validate_cached_vs_descriptor_kernel_args(const Program& program, const ProgramDescriptor& program_descriptor) {
+    for (size_t kernel_handle = 0; kernel_handle < program_descriptor.kernels.size(); ++kernel_handle) {
+        const auto& kernel_desc = program_descriptor.kernels[kernel_handle];
+        for (const auto& [core_coord, runtime_arg] : kernel_desc.runtime_args) {
+            if (!runtime_arg.empty()) {
+                auto& cached_runtime_args = GetRuntimeArgs(program, kernel_handle, core_coord);
+                TT_FATAL(
+                    cached_runtime_args.size() == runtime_arg.size(),
+                    "Runtime args size mismatch: cached {} vs new {}",
+                    cached_runtime_args.size(),
+                    runtime_arg.size());
+            }
+        }
+        if (!kernel_desc.common_runtime_args.empty()) {
+            auto& cached_common_runtime_args = GetCommonRuntimeArgs(program, kernel_handle);
+            TT_FATAL(
+                cached_common_runtime_args.size() == kernel_desc.common_runtime_args.size(),
+                "Common runtime args size mismatch: cached {} vs new {}",
+                cached_common_runtime_args.size(),
+                kernel_desc.common_runtime_args.size());
+        }
+    }
+}
+
+void patch_program_from_program_descriptor(
+    Program& program,
+    GenericMeshProgramFactory::shared_variables_t& shared_vars,
+    const ProgramDescriptor& program_descriptor) {
+    TT_ASSERT(
+        shared_vars.num_kernel_handles == program_descriptor.kernels.size(),
+        "Number of kernel handles mismatch: cached {} vs new program {}",
+        shared_vars.num_kernel_handles,
+        program_descriptor.kernels.size());
+
+    validate_cached_vs_descriptor_kernel_args(program, program_descriptor);
+    apply_descriptor_runtime_args(program, program_descriptor);
+
+    // `apply_descriptor_runtime_args` updates dynamic CB addresses when `cb_desc.buffer` is set; still apply
+    // total/page-size changes and global circular buffers here (same as legacy generic_op path).
+    for (size_t cb_idx = 0; cb_idx < program_descriptor.cbs.size(); ++cb_idx) {
+        const auto& cb_desc = program_descriptor.cbs[cb_idx];
+        auto cb_handle = shared_vars.cb_handles[cb_idx];
+        const CircularBufferConfig& cb_config = GetCircularBufferConfig(program, cb_handle);
+
+        if (cb_config.total_size() != cb_desc.total_size) {
+            UpdateCircularBufferTotalSize(program, cb_handle, cb_desc.total_size);
+        }
+        const auto& current_page_sizes = cb_config.page_sizes();
+        for (const auto& format_desc : cb_desc.format_descriptors) {
+            if (current_page_sizes[format_desc.buffer_index].has_value() &&
+                current_page_sizes[format_desc.buffer_index].value() != format_desc.page_size) {
+                UpdateCircularBufferPageSize(program, cb_handle, format_desc.buffer_index, format_desc.page_size);
+            }
+        }
+        if (cb_desc.global_circular_buffer != nullptr) {
+            experimental::UpdateDynamicCircularBufferAddress(program, cb_handle, *cb_desc.global_circular_buffer);
+        }
+    }
+}
+
+void patch_mesh_workload_programs_from_attributes(
+    GenericMeshProgramFactory::cached_mesh_workload_t& cached_mesh_workload,
+    const operation_attributes_t& operation_attributes) {
+    auto& workload_programs = cached_mesh_workload.workload.get_programs();
+    const auto& mesh_programs = operation_attributes.mesh_programs;
+
+    TT_FATAL(
+        workload_programs.size() == mesh_programs.size(),
+        "Size mismatch between cached workload programs ({}) and operation mesh_programs ({})",
+        workload_programs.size(),
+        mesh_programs.size());
+
+    for (const auto& [range, program_descriptor] : mesh_programs) {
+        auto program_it = workload_programs.find(range);
+        TT_FATAL(
+            program_it != workload_programs.end(),
+            "MeshCoordinateRange {} not found in cached workload programs",
+            range);
+
+        auto& shared_vars = cached_mesh_workload.shared_variables.at(range);
+        patch_program_from_program_descriptor(
+            program_it->second, shared_vars.program_shared_variables, program_descriptor);
+    }
+}
+
+}  // namespace
 
 GenericMeshProgramFactory::cached_mesh_workload_t GenericMeshProgramFactory::create_mesh_workload(
     const operation_attributes_t& operation_attributes,
@@ -47,93 +137,19 @@ GenericMeshProgramFactory::cached_program_t GenericMeshProgramFactory::create_at
     return {std::move(program), std::move(shared_vars)};
 }
 
-void override_program_runtime_arguments(
-    Program& program,
-    GenericMeshProgramFactory::shared_variables_t& shared_vars,
-    const ProgramDescriptor& program_descriptor) {
-    // Update kernel runtime args.
-    TT_ASSERT(
-        shared_vars.num_kernel_handles == program_descriptor.kernels.size(),
-        "Number of kernel handles mismatch: cached {} vs new program {}",
-        shared_vars.num_kernel_handles,
-        program_descriptor.kernels.size());
-    for (size_t kernel_handle = 0; kernel_handle < shared_vars.num_kernel_handles; ++kernel_handle) {
-        const auto& kernel_desc = program_descriptor.kernels[kernel_handle];
-
-        for (const auto& [core_coord, runtime_arg] : kernel_desc.runtime_args) {
-            if (!runtime_arg.empty()) {
-                auto& cached_runtime_args = GetRuntimeArgs(program, kernel_handle, core_coord);
-                TT_FATAL(
-                    cached_runtime_args.size() == runtime_arg.size(),
-                    "Runtime args size mismatch: cached {} vs new {}",
-                    cached_runtime_args.size(),
-                    runtime_arg.size());
-                std::copy(runtime_arg.begin(), runtime_arg.end(), cached_runtime_args.data());
-            }
-        }
-        if (!kernel_desc.common_runtime_args.empty()) {
-            auto& cached_common_runtime_args = GetCommonRuntimeArgs(program, kernel_handle);
-            TT_FATAL(
-                cached_common_runtime_args.size() == kernel_desc.common_runtime_args.size(),
-                "Common runtime args size mismatch: cached {} vs new {}",
-                cached_common_runtime_args.size(),
-                kernel_desc.common_runtime_args.size());
-            std::copy(
-                kernel_desc.common_runtime_args.begin(),
-                kernel_desc.common_runtime_args.end(),
-                cached_common_runtime_args.data());
-        }
-    }
-
-    // Update circular buffer config.
-    for (size_t cb_idx = 0; cb_idx < program_descriptor.cbs.size(); ++cb_idx) {
-        const auto& cb_desc = program_descriptor.cbs[cb_idx];
-        auto cb_handle = shared_vars.cb_handles[cb_idx];
-        const CircularBufferConfig& cb_config = GetCircularBufferConfig(program, cb_handle);
-
-        if (cb_config.total_size() != cb_desc.total_size) {
-            UpdateCircularBufferTotalSize(program, cb_handle, cb_desc.total_size);
-        }
-        const auto& current_page_sizes = cb_config.page_sizes();
-        for (const auto& format_desc : cb_desc.format_descriptors) {
-            if (current_page_sizes[format_desc.buffer_index].has_value() &&
-                current_page_sizes[format_desc.buffer_index].value() != format_desc.page_size) {
-                UpdateCircularBufferPageSize(program, cb_handle, format_desc.buffer_index, format_desc.page_size);
-            }
-        }
-        if (cb_desc.buffer != nullptr) {
-            UpdateDynamicCircularBufferAddress(program, cb_handle, *cb_desc.buffer, cb_desc.address_offset);
-        }
-        if (cb_desc.global_circular_buffer != nullptr) {
-            experimental::UpdateDynamicCircularBufferAddress(program, cb_handle, *cb_desc.global_circular_buffer);
-        }
-    }
+void GenericMeshProgramFactory::apply_descriptor(
+    cached_mesh_workload_t& cached_mesh_workload,
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& /*tensor_args*/,
+    tensor_return_value_t& /*tensor_return_value*/) {
+    patch_mesh_workload_programs_from_attributes(cached_mesh_workload, operation_attributes);
 }
 
 void GenericMeshProgramFactory::override_runtime_arguments(
     cached_mesh_workload_t& cached_mesh_workload,
     const operation_attributes_t& operation_attributes,
-    const tensor_args_t& /*tensor_args*/,
-    tensor_return_value_t& /*tensor_return_value*/) {
-    auto& workload_programs = cached_mesh_workload.workload.get_programs();
-    const auto& mesh_programs = operation_attributes.mesh_programs;
-
-    TT_FATAL(
-        workload_programs.size() == mesh_programs.size(),
-        "Size mismatch between cached workload programs ({}) and operation mesh_programs ({})",
-        workload_programs.size(),
-        mesh_programs.size());
-
-    for (const auto& [range, program_descriptor] : mesh_programs) {
-        auto program_it = workload_programs.find(range);
-        TT_FATAL(
-            program_it != workload_programs.end(),
-            "MeshCoordinateRange {} not found in cached workload programs",
-            range);
-
-        auto& shared_vars = cached_mesh_workload.shared_variables.at(range);
-        override_program_runtime_arguments(
-            program_it->second, shared_vars.program_shared_variables, program_descriptor);
-    }
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
+    apply_descriptor(cached_mesh_workload, operation_attributes, tensor_args, tensor_return_value);
 }
 }  // namespace ttnn::operations::generic::program

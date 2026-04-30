@@ -27,6 +27,15 @@ struct GenericMeshProgramFactory {
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value);
 
+    /// Preferred cache-hit path: applies kernel runtime args and dynamic CB addresses from each mesh-local
+    /// `ProgramDescriptor` via `tt::tt_metal::apply_descriptor_runtime_args`, then performs supplemental CB updates.
+    static void apply_descriptor(
+        cached_mesh_workload_t& cached_mesh_workload,
+        const operation_attributes_t& operation_attributes,
+        const tensor_args_t& tensor_args,
+        tensor_return_value_t& tensor_return_value);
+
+    /// Kept for `MeshWorkloadFactoryConcept`; forwards to `apply_descriptor`.
     static void override_runtime_arguments(
         cached_mesh_workload_t& cached_mesh_workload,
         const operation_attributes_t& operation_attributes,
