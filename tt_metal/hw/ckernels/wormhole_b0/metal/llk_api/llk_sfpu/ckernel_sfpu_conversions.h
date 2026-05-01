@@ -21,7 +21,7 @@ sfpi_inline sfpi::vInt _float_to_int32_positive_(sfpi::vFloat in) {
         sfpi::vInt man = exman8(in);
         // shift the mantissa by (23-exponent) to the right
         sfpi::vInt shift = exp - 23;  // 23 is number of mantissa bits in float32
-        man = shft(man, shift);
+        man = sfpi::vInt(shft(sfpi::vUInt(man), shift));
 
         result = man;
     }

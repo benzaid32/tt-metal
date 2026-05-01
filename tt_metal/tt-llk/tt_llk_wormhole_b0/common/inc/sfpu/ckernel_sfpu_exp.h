@@ -31,7 +31,7 @@ sfpi_inline sfpi::vInt _float_to_int32_for_exp_21f_(sfpi::vFloat val)
 {
     sfpi::vInt exp = sfpi::exexp(val);
     sfpi::vInt man  = sfpi::exman8(val); // get mantissa with implicit bit (man in [1; 2])
-    man             = sfpi::shft(man, exp);
+    man             = sfpi::vInt(sfpi::shft(sfpi::vUInt(man), exp));
     return man;
 }
 
