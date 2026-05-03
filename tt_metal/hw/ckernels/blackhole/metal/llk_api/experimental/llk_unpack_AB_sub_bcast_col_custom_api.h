@@ -12,13 +12,8 @@
  *************************************************************************/
 
 template <BroadcastType BType = BroadcastType::COL>
-inline void llk_unpack_AB_sub_bcast_col_init_custom(const std::uint32_t operandA) {
-    const std::uint32_t operandA_id = get_operand_id(operandA);
-    const std::uint32_t face_r_dim = get_operand_face_r_dim(operandA_id);
-    const std::uint32_t num_faces = get_operand_num_faces(operandA_id);
-    const bool narrow_tile = get_operand_narrow_tile(operandA_id);
-
-    _llk_unpack_AB_sub_bcast_col_init_custom_<BType>(face_r_dim, num_faces, narrow_tile);
+inline void llk_unpack_AB_sub_bcast_col_init_custom(const std::uint32_t /*operandA*/) {
+    _llk_unpack_AB_sub_bcast_col_init_custom_<BType>();
 }
 
 template <BroadcastType BType = BroadcastType::COL>
