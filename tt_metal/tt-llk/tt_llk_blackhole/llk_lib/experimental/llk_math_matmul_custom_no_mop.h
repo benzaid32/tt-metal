@@ -294,7 +294,7 @@ void run_throttled_sequence_no_mop<5>()
  * Level 4: throttle to 40% of max
  * Level 5: throttle to 33% of max
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
+template <int THROTTLE_LEVEL>
 inline void matmul_configure_mop_throttled_no_mop()
 {
     // in0 - loaded to SrcB
@@ -333,7 +333,7 @@ inline void _llk_math_matmul_init_no_mop_(
     matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose);
     if constexpr (THROTTLE_LEVEL > 0)
     {
-        matmul_configure_mop_throttled_no_mop<math_fidelity, THROTTLE_LEVEL>();
+        matmul_configure_mop_throttled_no_mop<THROTTLE_LEVEL>();
     }
     else
     {

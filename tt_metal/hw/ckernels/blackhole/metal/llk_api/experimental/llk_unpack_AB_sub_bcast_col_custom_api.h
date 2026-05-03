@@ -11,12 +11,10 @@
  * LLK UNPACK AB SUB BCAST COL CUSTOM - SDPA specialized blocked sub path
  *************************************************************************/
 
-template <BroadcastType BType = BroadcastType::COL>
 inline void llk_unpack_AB_sub_bcast_col_init_custom(const std::uint32_t /*operandA*/) {
-    _llk_unpack_AB_sub_bcast_col_init_custom_<BType>();
+    _llk_unpack_AB_sub_bcast_col_init_custom_();
 }
 
-template <BroadcastType BType = BroadcastType::COL>
 inline void llk_unpack_AB_sub_bcast_col_custom(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -37,5 +35,5 @@ inline void llk_unpack_AB_sub_bcast_col_custom(
     LLK_ASSERT(cb_access_within_bounds(operandA_id, tile_index_a, 1), "Indexed tile read exceeds CB boundary");
     LLK_ASSERT(cb_access_within_bounds(operandB_id, tile_index_b, 1), "Indexed tile read exceeds CB boundary");
 
-    _llk_unpack_AB_sub_bcast_col_custom_<BType>(address_a, address_b, ct_dim);
+    _llk_unpack_AB_sub_bcast_col_custom_(address_a, address_b, ct_dim);
 }
