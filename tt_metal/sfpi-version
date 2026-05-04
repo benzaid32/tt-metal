@@ -1,13 +1,14 @@
-# sfpi release 7.46.0
+# sfpi trial 7.46.0-fence-34185
+
+		#######################################
+		###   NOT A RELEASE, DO NOT DEPLOY  ###
+		#######################################
 
 sfpi_repo='https://github.com/tenstorrent/sfpi'
-sfpi_version='7.46.0'
-sfpi_base=''
-sfpi_build='555'
+sfpi_version='7.46.0-fence-34185'
+sfpi_base='7.46.0'
+sfpi_build='556'
 sfpi_hashtype='sha256'
-sfpi_aarch64_debian_txz_hash='a80138a88bcfa8428fd97321873e6b467d3a02699e0c8323b0cca5d84aebef54'
-sfpi_aarch64_debian_deb_hash='7561b9553d510825202fa4e73e02ae2fbf2d0e1a9d1bf0446d616e3e036ede18'
-sfpi_x86_64_debian_txz_hash='a799799aef5a79c00709d84ba9cd89662df1265e8ae9a5a15698994063fedfee'
-sfpi_x86_64_debian_deb_hash='60b062157be650e2e43aaeaf4e7ad4e52fb4a0bec78525304451e22e5420df03'
-sfpi_x86_64_fedora_txz_hash='441ff4954f5c28a067401f0343f23ad5ec47f6bf42e16b8c5c91da7d625993df'
-sfpi_x86_64_fedora_rpm_hash='71798f7c0233c41df8cce17b205764e6aef45bd03845a933839560846cf605f7'
+sfpi_x86_64_debian_txz_hash='4f8ba5ea5b20a1462fe926618da31ec8c656fad33132cfda987d588c723b8977'
+sfpi_x86_64_debian_deb_hash='5cf19fc48b5bc02822d7c779a57a54986bdb3fb59839ae0277b491a4e23b5300'
+sfpi_x86_64_fedora_rpm_hash='141b190d442f02a4f376b9b86402c60a3276b4eb1d09662b73df7da12317ceba'
