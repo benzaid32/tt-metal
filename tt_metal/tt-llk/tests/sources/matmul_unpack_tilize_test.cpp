@@ -37,9 +37,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig(&formats_array)[2] = params.formats;
 #endif
 
-#ifdef ARCH_BLACKHOLE
-    const std::uint32_t block_ct_dim = 0;
-#else
+#ifndef ARCH_BLACKHOLE
     const std::uint32_t block_ct_dim = BLOCK_CT_DIM;
 #endif
 
