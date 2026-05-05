@@ -125,9 +125,19 @@ RotateDeviceOperation::tensor_return_value_t RotateDeviceOperation::create_outpu
 
 ttsl::hash::hash_t RotateDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Include angle/center/fill/expand: they drive runtime args (cos/sin/center_x/y/fill_value)
+    // that are not part of the descriptor's compile_time_args. Without them in the hash, two
+    // calls with different angles would hit the same cache entry, and the BufferBinding fast
+    // cache-hit path would skip create_descriptor() and leave the angle scalars stale.
     return ttsl::hash::hash_objects_with_default_seed(
         operation_attributes.memory_config,
         operation_attributes.interpolation_mode,
+        operation_attributes.angle,
+        operation_attributes.center.has_value(),
+        operation_attributes.center.has_value() ? std::get<0>(*operation_attributes.center) : 0.0f,
+        operation_attributes.center.has_value() ? std::get<1>(*operation_attributes.center) : 0.0f,
+        operation_attributes.fill,
+        operation_attributes.expand,
         tensor_args.input.logical_shape(),
         tensor_args.input.dtype());
 }
