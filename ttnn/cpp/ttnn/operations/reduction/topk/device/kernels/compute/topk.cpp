@@ -210,12 +210,12 @@ void kernel_main() {
         // Main processing loop: refactored into single loop to fit TRISC2 memory constraints
         uint32_t input_take = 2;  // First iteration processes 2 tiles, subsequent iterations process 1
         for (uint32_t count = 1; count < Wt; count++) {
-            cb_reserve_back(transposed_val_cb_index, input_take);
-            cb_reserve_back(transposed_ind_cb_index, input_take);
-
             // Transpose input tiles from WH to HW format and pack to intermediate buffers
 
             for (uint32_t i = 0; i < input_take; i++) {
+                cb_reserve_back(transposed_val_cb_index, 1);
+                cb_reserve_back(transposed_ind_cb_index, 1);
+
                 cb_wait_front(input_val_cb_index, 1);
                 cb_wait_front(input_ind_cb_index, 1);
 
@@ -240,11 +240,11 @@ void kernel_main() {
 
                 cb_pop_front(input_val_cb_index, 1);
                 cb_pop_front(input_ind_cb_index, 1);
-            }
 
-            // Store transposed tiles for insertion sort processing
-            cb_push_back(transposed_val_cb_index, input_take);
-            cb_push_back(transposed_ind_cb_index, input_take);
+                // Store each transposed tile separately so a push can wrap at the CB boundary.
+                cb_push_back(transposed_val_cb_index, 1);
+                cb_push_back(transposed_ind_cb_index, 1);
+            }
 
             // Insertion sort into result preparation buffer
             // Process each output tile position for insertion sort
