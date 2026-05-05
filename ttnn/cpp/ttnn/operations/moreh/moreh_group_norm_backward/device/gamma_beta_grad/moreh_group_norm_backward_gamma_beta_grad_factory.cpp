@@ -243,14 +243,16 @@ MorehGroupNormBackwardGammaBetaGradOperation::MorehGroupNormBackwardGammaBetaGra
             TT_THROW("Core not in specified core ranges.");
         }
 
-        // reader
-        reader_desc.emplace_runtime_args(
+        // NOTE: do not pass Buffer* here. tile_offset/num_channels_per_core/etc are
+        // per-core shape-derived; using BufferBinding would skip create_descriptor()
+        // on cache hits and leave those scalars stale.
+        reader_desc.runtime_args.emplace_back(
             core,
-            {
-                output_grad_buf,
-                input_buf,
-                mean_buf,
-                rstd_buf,
+            tt::tt_metal::KernelDescriptor::CoreRuntimeArgs{
+                output_grad_buf->address(),
+                input_buf->address(),
+                mean_buf->address(),
+                rstd_buf->address(),
                 tile_offset,
                 num_channels_per_core,
                 num_inner_tiles,
@@ -260,10 +262,10 @@ MorehGroupNormBackwardGammaBetaGradOperation::MorehGroupNormBackwardGammaBetaGra
                 origin_w,
             });
 
-        // writer
-        writer_desc.emplace_runtime_args(
+        // writer (already address-only, no BufferBinding)
+        writer_desc.runtime_args.emplace_back(
             core,
-            {
+            tt::tt_metal::KernelDescriptor::CoreRuntimeArgs{
                 gamma_grad_addr,
                 beta_grad_addr,
                 tile_offset,

@@ -301,11 +301,15 @@ tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::
             TT_THROW("Core not in specified core ranges.");
         }
 
+        // NOTE: do not pass Buffer* here. scaler_bits / eps_bits are
+        // operation_attribute-derived and gamma_addr/beta_addr/mean_addr/rstd_addr
+        // are optional-tensor addresses; using BufferBinding would skip
+        // create_descriptor() on cache hits and leave those scalars stale.
         // reader
-        reader_desc.emplace_runtime_args(
+        reader_desc.runtime_args.emplace_back(
             core,
-            {
-                input_buf,
+            tt::tt_metal::KernelDescriptor::CoreRuntimeArgs{
+                input_buf->address(),
                 gamma_addr,
                 beta_addr,
                 scaler_bits,
@@ -320,10 +324,10 @@ tt::tt_metal::ProgramDescriptor MorehGroupNormOperation::MorehGroupNormFactory::
             });
 
         // writer
-        writer_desc.emplace_runtime_args(
+        writer_desc.runtime_args.emplace_back(
             core,
-            {
-                output_buf,
+            tt::tt_metal::KernelDescriptor::CoreRuntimeArgs{
+                output_buf->address(),
                 mean_addr,
                 rstd_addr,
                 tile_offset,
