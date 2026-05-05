@@ -343,10 +343,13 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
             start_stick_id = sticks_processed;
         }
 
-        reader_desc.emplace_runtime_args(
+        // NOTE: do not pass Buffer* here. Rotation angles (cos/sin/center) are
+        // attribute-dependent and change between calls; using BufferBinding would
+        // skip create_descriptor() on cache hits and leave angle scalars stale.
+        reader_desc.runtime_args.emplace_back(
             core,
-            {
-                input_tensor.buffer(),
+            KernelDescriptor::CoreRuntimeArgs{
+                input_tensor.buffer()->address(),
                 num_sticks,
                 start_stick_id,
                 static_cast<uint32_t>(cos_angle_q16),
@@ -357,10 +360,10 @@ ProgramDescriptor RotateDeviceOperation::BilinearProgramFactory::create_descript
             });
 
         if (!any_sharded && writer_desc.has_value()) {
-            writer_desc->emplace_runtime_args(
+            writer_desc->runtime_args.emplace_back(
                 core,
-                {
-                    output_tensor.buffer(),
+                KernelDescriptor::CoreRuntimeArgs{
+                    output_tensor.buffer()->address(),
                     num_sticks,
                     start_stick_id,
                 });

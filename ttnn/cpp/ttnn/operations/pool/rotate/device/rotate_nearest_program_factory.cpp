@@ -252,10 +252,14 @@ ProgramDescriptor RotateDeviceOperation::NearestProgramFactory::create_descripto
                 start_stick_id = i * input_nsticks_per_core;
             }
 
-            reader_desc.emplace_runtime_args(
+            // NOTE: do not pass Buffer* here. The rotation angles (cos/sin/center)
+            // are attribute-dependent and change between calls; using BufferBinding
+            // would activate the fast cache-hit path that skips create_descriptor()
+            // and leave the angle scalars stale on subsequent calls with new angles.
+            reader_desc.runtime_args.emplace_back(
                 core,
-                {
-                    input_tensor.buffer(),
+                KernelDescriptor::CoreRuntimeArgs{
+                    input_tensor.buffer()->address(),
                     input_nsticks_per_core,
                     start_stick_id,
                     static_cast<uint32_t>(fixed_point_arithmetic::float_to_fixed(cos_angle)),
@@ -265,10 +269,10 @@ ProgramDescriptor RotateDeviceOperation::NearestProgramFactory::create_descripto
                     static_cast<uint32_t>(fill_value_bf16),
                 });
 
-            writer_desc.emplace_runtime_args(
+            writer_desc.runtime_args.emplace_back(
                 core,
-                {
-                    output_tensor.buffer(),
+                KernelDescriptor::CoreRuntimeArgs{
+                    output_tensor.buffer()->address(),
                     input_nsticks_per_core,
                     start_stick_id,
                 });
@@ -280,10 +284,10 @@ ProgramDescriptor RotateDeviceOperation::NearestProgramFactory::create_descripto
             const uint32_t num_sticks =
                 core_group_1.contains(core) ? num_sticks_per_core_group_1 : num_sticks_per_core_group_2;
 
-            reader_desc.emplace_runtime_args(
+            reader_desc.runtime_args.emplace_back(
                 core,
-                {
-                    input_tensor.buffer(),
+                KernelDescriptor::CoreRuntimeArgs{
+                    input_tensor.buffer()->address(),
                     num_sticks,
                     sticks_processed,
                     static_cast<uint32_t>(fixed_point_arithmetic::float_to_fixed(cos_angle)),
@@ -293,10 +297,10 @@ ProgramDescriptor RotateDeviceOperation::NearestProgramFactory::create_descripto
                     static_cast<uint32_t>(fill_value_bf16),
                 });
 
-            writer_desc.emplace_runtime_args(
+            writer_desc.runtime_args.emplace_back(
                 core,
-                {
-                    output_tensor.buffer(),
+                KernelDescriptor::CoreRuntimeArgs{
+                    output_tensor.buffer()->address(),
                     num_sticks,
                     sticks_processed,
                 });
