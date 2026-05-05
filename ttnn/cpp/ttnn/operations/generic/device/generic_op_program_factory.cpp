@@ -44,7 +44,7 @@ void patch_program_from_program_descriptor(
     Program& program,
     GenericMeshProgramFactory::shared_variables_t& shared_vars,
     const ProgramDescriptor& program_descriptor) {
-    TT_ASSERT(
+    TT_FATAL(
         shared_vars.num_kernel_handles == program_descriptor.kernels.size(),
         "Number of kernel handles mismatch: cached {} vs new program {}",
         shared_vars.num_kernel_handles,
