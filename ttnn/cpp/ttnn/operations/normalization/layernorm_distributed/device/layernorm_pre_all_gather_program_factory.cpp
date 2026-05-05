@@ -70,6 +70,12 @@ LayerNormPreAllGatherProgramFactory::cached_program_t LayerNormPreAllGatherProgr
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
     tt::DataFormat scaler_cb_data_format =
         in_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    tt::DataFormat inb_data_format = tt::DataFormat::Invalid;
+    uint32_t inb_single_tile_size = 0;
+    if (fuse_pre_add) {
+        inb_data_format = tt::tt_metal::datatype_to_dataformat_converter(b->dtype());
+        inb_single_tile_size = tt::tile_size(inb_data_format);
+    }
     uint32_t in_single_tile_size = tt::tile_size(in_data_format);
     uint32_t out_single_tile_size = tt::tile_size(out_data_format);
     uint32_t single_tile_size = tt::tile_size(cb_data_format);
@@ -194,10 +200,11 @@ LayerNormPreAllGatherProgramFactory::cached_program_t LayerNormPreAllGatherProgr
     tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_reduce_config);
 
     if (fuse_pre_add) {
-        // c_5 -> residual b
+        // c_5 -> residual b. Sized in residual's own data format so a residual with a different
+        // dtype than the input is read correctly; add_tiles handles the per-operand format.
         auto cb_res_config =
-            tt::tt_metal::CircularBufferConfig(res_tiles * in_single_tile_size, {{tt::CBIndex::c_5, in_data_format}})
-                .set_page_size(tt::CBIndex::c_5, in_single_tile_size);
+            tt::tt_metal::CircularBufferConfig(res_tiles * inb_single_tile_size, {{tt::CBIndex::c_5, inb_data_format}})
+                .set_page_size(tt::CBIndex::c_5, inb_single_tile_size);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_res_config);
         // c_3 -> fused a + b (compute kernel writes into this and downstream consumes)
         auto cb_fused_config =
@@ -308,6 +315,8 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
     using namespace CMAKE_UNIQUE_NAMESPACE;
 
     const auto& a = tensor_args.input;
+    const auto& b = tensor_args.residual_input_tensor;
+    const bool fuse_pre_add = b.has_value();
     const uint32_t tile_height = a.tensor_spec().tile().get_height();
     const uint32_t tile_width = a.tensor_spec().tile().get_width();
     const auto& shape = a.padded_shape();
@@ -333,6 +342,12 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
     tt::DataFormat scaler_cb_data_format =
         in_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    tt::DataFormat inb_data_format = tt::DataFormat::Invalid;
+    uint32_t inb_single_tile_size = 0;
+    if (fuse_pre_add) {
+        inb_data_format = tt::tt_metal::datatype_to_dataformat_converter(b->dtype());
+        inb_single_tile_size = tt::tile_size(inb_data_format);
+    }
     uint32_t in_single_tile_size = tt::tile_size(in_data_format);
     uint32_t out_single_tile_size = tt::tile_size(out_data_format);
     uint32_t single_tile_size = tt::tile_size(cb_data_format);
@@ -340,10 +355,13 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
 
     auto a_addr = a.buffer()->address();
     auto dst_addr = output.buffer()->address();
+    auto b_addr = fuse_pre_add ? b->buffer()->address() : 0;
 
     const uint32_t double_buffer_constant = 2;
     const uint32_t in0_tiles = Wt * double_buffer_constant;
     const uint32_t in1_tiles = 1;  // reduce scalar
+    const uint32_t res_tiles = Wt * double_buffer_constant;    // residual b
+    const uint32_t fused_tiles = Wt * double_buffer_constant;  // a + b
 
     const uint32_t intermed0_tiles = Wt * double_buffer_constant;  // x^2
     uint32_t out0_tiles = 1;
@@ -399,18 +417,26 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
         (std::uint32_t)cores_y,
     };
     tt::tt_metal::TensorAccessorArgs(a.buffer()).append_to(reader_compile_time_args);
+    if (fuse_pre_add) {
+        tt::tt_metal::TensorAccessorArgs(b->buffer()).append_to(reader_compile_time_args);
+    }
 
     std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)writer_block_size};
     tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_compile_time_args);
 
+    std::map<std::string, std::string> reader_defines;
     std::map<std::string, std::string> compute_defines;
+    if (fuse_pre_add) {
+        reader_defines["FUSE_PRE_ADD"] = "1";
+        compute_defines["FUSE_PRE_ADD"] = "1";
+    }
 
     auto reader_kernels_id = tt::tt_metal::CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/normalization/layernorm_distributed/device/kernels/dataflow/"
         "reader_layernorm_preallgather_2d.cpp",
         all_cores,
-        tt::tt_metal::ReaderDataMovementConfig(reader_compile_time_args));
+        tt::tt_metal::ReaderDataMovementConfig(reader_compile_time_args, reader_defines));
 
     auto writer_kernels_id = tt::tt_metal::CreateKernel(
         program,
@@ -451,6 +477,20 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
             .set_page_size(tt::CBIndex::c_1, scaler_tile_size);
     tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_reduce_config);
 
+    if (fuse_pre_add) {
+        // c_5 -> residual b. Sized in residual's own data format so a residual with a different
+        // dtype than the input is read correctly; add_tiles handles the per-operand format.
+        auto cb_res_config =
+            tt::tt_metal::CircularBufferConfig(res_tiles * inb_single_tile_size, {{tt::CBIndex::c_5, inb_data_format}})
+                .set_page_size(tt::CBIndex::c_5, inb_single_tile_size);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_res_config);
+        // c_3 -> fused a + b (compute kernel writes into this and downstream consumes)
+        auto cb_fused_config =
+            tt::tt_metal::CircularBufferConfig(fused_tiles * single_tile_size, {{tt::CBIndex::c_3, cb_data_format}})
+                .set_page_size(tt::CBIndex::c_3, single_tile_size);
+        tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_fused_config);
+    }
+
     // LN and RMS shared intermediates
     // c_intermed0 -> x^2
     auto cb_intermed0_config =
@@ -488,18 +528,19 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
             uint32_t in_tile_offset = (x * Wt) + (y * tiles_per_core_y);
             uint32_t out_tile_offset = x * out0_tiles;
 
-            tt::tt_metal::SetRuntimeArgs(
-                program,
-                reader_kernels_id,
-                core,
-                {a_addr,
-                 tiles_per_core_x,
-                 tiles_per_core_y,
-                 in_tile_offset,
-                 is_merge_core,
-                 merge_core.x,
-                 merge_core.y,
-                 y});
+            std::vector<uint32_t> reader_args = {
+                a_addr,
+                tiles_per_core_x,
+                tiles_per_core_y,
+                in_tile_offset,
+                is_merge_core,
+                merge_core.x,
+                merge_core.y,
+                y};
+            if (fuse_pre_add) {
+                reader_args.push_back(b_addr);
+            }
+            tt::tt_metal::SetRuntimeArgs(program, reader_kernels_id, core, reader_args);
             tt::tt_metal::SetRuntimeArgs(program, compute_kernels_id, core, {is_merge_core});
             if (is_merge_core) {
                 tt::tt_metal::SetRuntimeArgs(
@@ -523,6 +564,8 @@ void LayerNormPreAllGather2DProgramFactory::override_runtime_arguments(
 
     const auto input_addr = tensor_args.input.buffer()->address();
     const auto output_addr = output.buffer()->address();
+    const bool fuse_pre_add = tensor_args.residual_input_tensor.has_value();
+    const auto residual_addr = fuse_pre_add ? tensor_args.residual_input_tensor->buffer()->address() : 0;
 
     auto& reader_runtime_args_by_core = tt::tt_metal::GetRuntimeArgs(program, shared_vars.reader_kernel_id);
     auto& writer_runtime_args_by_core = tt::tt_metal::GetRuntimeArgs(program, shared_vars.writer_kernel_id);
@@ -531,6 +574,9 @@ void LayerNormPreAllGather2DProgramFactory::override_runtime_arguments(
         {
             auto& reader_args = reader_runtime_args_by_core.at(core.x).at(core.y);
             reader_args[0] = input_addr;
+            if (fuse_pre_add) {
+                reader_args[8] = residual_addr;
+            }
         }
 
         if (core.y == 0) {

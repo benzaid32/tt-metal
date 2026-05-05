@@ -87,6 +87,12 @@ LayerNormPreAllGatherWelfordProgramFactory::cached_program_t LayerNormPreAllGath
     tt::DataFormat in_data_format = tt::tt_metal::datatype_to_dataformat_converter(a.dtype());
     tt::DataFormat out_data_format = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
+    tt::DataFormat inb_data_format = tt::DataFormat::Invalid;
+    uint32_t inb_single_tile_size = 0;
+    if (fuse_pre_add) {
+        inb_data_format = tt::tt_metal::datatype_to_dataformat_converter(b->dtype());
+        inb_single_tile_size = tt::tile_size(inb_data_format);
+    }
     uint32_t in_single_tile_size = tt::tile_size(in_data_format);
     uint32_t out_single_tile_size = tt::tile_size(out_data_format);
     uint32_t single_tile_size = tt::tile_size(cb_data_format);
@@ -179,10 +185,11 @@ LayerNormPreAllGatherWelfordProgramFactory::cached_program_t LayerNormPreAllGath
     tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_src0_config);
 
     if (fuse_pre_add) {
-        // c_5 -> residual b
+        // c_5 -> residual b. Sized in residual's own data format so a residual with a different
+        // dtype than the input is read correctly; add_tiles handles the per-operand format.
         auto cb_res_config =
-            tt::tt_metal::CircularBufferConfig(res_tiles * in_single_tile_size, {{tt::CBIndex::c_5, in_data_format}})
-                .set_page_size(tt::CBIndex::c_5, in_single_tile_size);
+            tt::tt_metal::CircularBufferConfig(res_tiles * inb_single_tile_size, {{tt::CBIndex::c_5, inb_data_format}})
+                .set_page_size(tt::CBIndex::c_5, inb_single_tile_size);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_res_config);
         // c_3 -> fused a + b (compute kernel writes here, welford consumes from it)
         auto cb_fused_config =
