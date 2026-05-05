@@ -9,7 +9,6 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #include <bit>
 #include <cmath>
-#include <numeric>
 
 namespace ttnn::prim {
 
@@ -82,6 +81,10 @@ ReduceMultiCoreHProgramFactory::cached_program_t ReduceMultiCoreHProgramFactory:
     uint32_t src0_cb_index = CBIndex::c_0;
     uint32_t src1_cb_index = CBIndex::c_1;
     CBHandle cb_src1 = 0;
+    auto negate_cb_tiles_for_group = [&](uint32_t cols_per_core) {
+        return use_width_sharding ? chunk_size : cols_per_core;
+    };
+
     if (use_width_sharding) {
         uint32_t num_shard_tiles = a.shard_spec().value().numel() / tile_hw;
         uint32_t num_input_tiles = 2;
@@ -123,12 +126,30 @@ ReduceMultiCoreHProgramFactory::cached_program_t ReduceMultiCoreHProgramFactory:
                 .set_globally_allocated_address(*output.buffer());
         cb_output = tt_metal::CreateCircularBuffer(program, all_cores, cb_output_config);
     } else {
-        uint32_t num_output_tiles = operation_attributes.negate ? chunk_size : 2;
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * dst_single_tile_size, {{output_cb_index, dst_cb_data_format}})
-                .set_page_size(output_cb_index, dst_single_tile_size);
-        cb_output = tt_metal::CreateCircularBuffer(program, all_cores, cb_output_config);
+        if (operation_attributes.negate) {
+            uint32_t num_output_tiles_group_1 = negate_cb_tiles_for_group(num_cols_per_core_group_1);
+            tt_metal::CircularBufferConfig cb_output_config_group_1 =
+                tt_metal::CircularBufferConfig(
+                    num_output_tiles_group_1 * dst_single_tile_size, {{output_cb_index, dst_cb_data_format}})
+                    .set_page_size(output_cb_index, dst_single_tile_size);
+            cb_output = tt_metal::CreateCircularBuffer(program, core_group_1, cb_output_config_group_1);
+
+            if (num_cols_per_core_group_2 > 0) {
+                uint32_t num_output_tiles_group_2 = negate_cb_tiles_for_group(num_cols_per_core_group_2);
+                tt_metal::CircularBufferConfig cb_output_config_group_2 =
+                    tt_metal::CircularBufferConfig(
+                        num_output_tiles_group_2 * dst_single_tile_size, {{output_cb_index, dst_cb_data_format}})
+                        .set_page_size(output_cb_index, dst_single_tile_size);
+                tt_metal::CreateCircularBuffer(program, core_group_2, cb_output_config_group_2);
+            }
+        } else {
+            uint32_t num_output_tiles = 2;
+            tt_metal::CircularBufferConfig cb_output_config =
+                tt_metal::CircularBufferConfig(
+                    num_output_tiles * dst_single_tile_size, {{output_cb_index, dst_cb_data_format}})
+                    .set_page_size(output_cb_index, dst_single_tile_size);
+            cb_output = tt_metal::CreateCircularBuffer(program, all_cores, cb_output_config);
+        }
     }
     tt_metal::Buffer* src0_buffer = a.buffer();
     tt_metal::KernelHandle reader_kernel_id;
@@ -137,51 +158,31 @@ ReduceMultiCoreHProgramFactory::cached_program_t ReduceMultiCoreHProgramFactory:
     uint32_t post_mul_scaler_bits = std::bit_cast<uint32_t>(operation_attributes.post_mul_scaler);
 
     if (operation_attributes.negate) {
-        // The reduce_h_neg kernel pushes ntiles tiles per inner-loop iteration
-        // via push_back(ntiles).  The CB FIFO write pointer only wraps when it
-        // exactly reaches fifo_limit, so the CB size must be a multiple of
-        // every push size that occurs.
-        //
-        // For a core with Wt_per_core columns and row_chunk == chunk_size:
-        //   - Wt_per_core >= chunk_size: push sizes are chunk_size (full
-        //     chunks) and Wt_per_core % chunk_size (partial last chunk).
-        //   - Wt_per_core < chunk_size:  the only push size is Wt_per_core
-        //     (no full-sized chunk ever occurs).
-        //
-        // Compute the LCM of only the push sizes that actually occur across
-        // both core groups to avoid unnecessarily inflating the CB allocation.
-        uint32_t negate_cb_tiles = 1;
-        auto include_push_sizes = [&](uint32_t cols_per_core) {
-            if (cols_per_core == 0) {
-                return;
-            }
-            if (cols_per_core >= chunk_size) {
-                negate_cb_tiles = std::lcm(negate_cb_tiles, chunk_size);
-                uint32_t partial = cols_per_core % chunk_size;
-                if (partial > 0) {
-                    negate_cb_tiles = std::lcm(negate_cb_tiles, partial);
-                }
-            } else {
-                negate_cb_tiles = std::lcm(negate_cb_tiles, cols_per_core);
-            }
-        };
-        include_push_sizes(num_cols_per_core_group_1);
-        if (num_cols_per_core_group_2 > 0) {
-            include_push_sizes(num_cols_per_core_group_2);
-        }
-
+        // reduce_h_neg pushes/copies chunks of up to row_chunk tiles. For non-sharded tensors,
+        // the complete per-core chunk sequence spans num_cols_per_core tiles, so size each
+        // core group's scratch CBs to that cycle length and avoid chunk reads/writes crossing
+        // the circular boundary on the next iteration.
         uint32_t acc_cb_index = CBIndex::c_4;
-        tt_metal::CircularBufferConfig cb_acc_config =
-            tt_metal::CircularBufferConfig(negate_cb_tiles * dst_single_tile_size, {{acc_cb_index, dst_cb_data_format}})
-                .set_page_size(acc_cb_index, dst_single_tile_size);
-        tt_metal::CreateCircularBuffer(program, all_cores, cb_acc_config);
-
         uint32_t ineg_cb_index = CBIndex::c_5;
-        tt_metal::CircularBufferConfig cb_ineg_config =
-            tt_metal::CircularBufferConfig(
-                negate_cb_tiles * dst_single_tile_size, {{ineg_cb_index, dst_cb_data_format}})
-                .set_page_size(ineg_cb_index, dst_single_tile_size);
-        tt_metal::CreateCircularBuffer(program, all_cores, cb_ineg_config);
+        auto create_negate_scratch_cbs = [&](const CoreRangeSet& core_group, uint32_t cols_per_core) {
+            uint32_t negate_cb_tiles = negate_cb_tiles_for_group(cols_per_core);
+            tt_metal::CircularBufferConfig cb_acc_config =
+                tt_metal::CircularBufferConfig(
+                    negate_cb_tiles * dst_single_tile_size, {{acc_cb_index, dst_cb_data_format}})
+                    .set_page_size(acc_cb_index, dst_single_tile_size);
+            tt_metal::CreateCircularBuffer(program, core_group, cb_acc_config);
+
+            tt_metal::CircularBufferConfig cb_ineg_config =
+                tt_metal::CircularBufferConfig(
+                    negate_cb_tiles * dst_single_tile_size, {{ineg_cb_index, dst_cb_data_format}})
+                    .set_page_size(ineg_cb_index, dst_single_tile_size);
+            tt_metal::CreateCircularBuffer(program, core_group, cb_ineg_config);
+        };
+
+        create_negate_scratch_cbs(core_group_1, num_cols_per_core_group_1);
+        if (num_cols_per_core_group_2 > 0) {
+            create_negate_scratch_cbs(core_group_2, num_cols_per_core_group_2);
+        }
     }
 
     std::map<std::string, std::string> reduce_defines =
