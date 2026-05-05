@@ -13,6 +13,8 @@ Run:
 """
 
 import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
@@ -117,6 +119,49 @@ ROUTED_EXPERT_LAYER_IDX = 4
 DENSE_LAYER_IDX = 0  # Layer index for dense (MLP) weights when is_moe=False
 DENSE_SHARED_N = 2048  # Blitz uses first 2048 of 18432 as shared expert for dense MLP
 DENSE_INTERMEDIATE_SIZE = 18432  # Full dense MLP intermediate size (gate/up rows, down cols)
+
+# DeepSeek-R1-0528 has BSPM artifacts for layers 3..61 (3..60 are MoE; 61 is MTP).
+BSPM_LAYER_RANGE = range(3, 62)
+
+
+def _optional_bspm_dir() -> Path | None:
+    """Return model-specific BSPM directory when BSPM_DIR/BSPM_RESULTS_DIR is configured."""
+    raw = os.getenv("BSPM_DIR") or os.getenv("BSPM_RESULTS_DIR")
+    if not raw or not raw.strip():
+        return None
+    return Path(raw.strip()) / "deepseek-r1-0528"
+
+
+class _WritableStateDictOverlay(Mapping):
+    """Read-through proxy with a writable layer over a read-only state dict.
+
+    LazyStateDict (real-weights path) is a Mapping, not MutableMapping, so test
+    helpers that rig routing tensors via ``state_dict[k] = v`` cannot write to
+    it directly. This overlay lets the test stash rigged tensors without
+    mutating the underlying source. Iteration delegates to the base; overrides
+    only shadow values for keys that already exist there.
+    """
+
+    def __init__(self, base):
+        self._base = base
+        self._overrides: dict = {}
+
+    def __getitem__(self, key):
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base[key]
+
+    def __setitem__(self, key, value):
+        self._overrides[key] = value
+
+    def __contains__(self, key):
+        return key in self._overrides or key in self._base
+
+    def __iter__(self):
+        return iter(self._base)
+
+    def __len__(self):
+        return len(self._base)
 
 
 # ============================================================================
@@ -245,6 +290,8 @@ def create_routed_expert_tensors(
     layer_idx=None,
     compressed_tp8=False,
     num_routed_experts=256,
+    bspm_dir: Path | None = None,
+    expert_ids: Sequence[int] | None = None,
 ):
     """
     Create all tensors needed for MoE routed expert test.
@@ -369,7 +416,15 @@ def create_routed_expert_tensors(
         # Expected HF expert shapes: gate/up (GATE_PROJ_N, K), down (K, GATE_PROJ_N)
         expected_gate_up = (RoutedExpert.GATE_PROJ_N, RoutedExpert.K)
         expected_down = (RoutedExpert.K, RoutedExpert.GATE_PROJ_N)
-        expert0_prefix = f"{layer_key}.mlp.experts.0."
+        # Slot-to-real-id mapping. When expert_ids is set, slot[i] holds the weight
+        # of real-expert effective_ids[i]; the kernel sees only slot indices.
+        if expert_ids is not None:
+            effective_ids = list(expert_ids)
+            if len(effective_ids) != num_experts:
+                raise ValueError(f"len(expert_ids)={len(effective_ids)} must equal num_experts={num_experts}")
+        else:
+            effective_ids = list(range(num_experts))
+        expert0_prefix = f"{layer_key}.mlp.experts.{effective_ids[0]}."
         assert state_dict[f"{expert0_prefix}gate_proj.weight"].shape == expected_gate_up
         assert state_dict[f"{expert0_prefix}up_proj.weight"].shape == expected_gate_up
         assert state_dict[f"{expert0_prefix}down_proj.weight"].shape == expected_down
@@ -379,12 +434,13 @@ def create_routed_expert_tensors(
             torch_gate_mm_weights = state_dict[gate_key].T.contiguous()
             torch_bias = state_dict[bias_key].reshape(1, 8, 32).contiguous().to(torch.bfloat16)
         for e in range(num_experts):
+            eid = effective_ids[e]
             # HF layout: gate/up (out,in)=(2048,7168), down (7168,2048); golden wants (1,1,K,N)
-            w_g = state_dict[f"{layer_key}.mlp.experts.{e}.gate_proj.weight"].T.contiguous()
+            w_g = state_dict[f"{layer_key}.mlp.experts.{eid}.gate_proj.weight"].T.contiguous()
             expert_weights_dict[e] = w_g.reshape(1, 1, gate_proj_K, gate_proj_N)
-            w_u = state_dict[f"{layer_key}.mlp.experts.{e}.up_proj.weight"].T.contiguous()
+            w_u = state_dict[f"{layer_key}.mlp.experts.{eid}.up_proj.weight"].T.contiguous()
             up_proj_weights_dict[e] = w_u.reshape(1, 1, gate_proj_K, gate_proj_N)
-            w_d = state_dict[f"{layer_key}.mlp.experts.{e}.down_proj.weight"].T.contiguous()
+            w_d = state_dict[f"{layer_key}.mlp.experts.{eid}.down_proj.weight"].T.contiguous()
             down_proj_weights_dict[e] = w_d.reshape(1, 1, down_proj_K, down_proj_N)
 
         routed_weights = prepare_routed_expert_weights(
@@ -395,6 +451,8 @@ def create_routed_expert_tensors(
             num_routed_experts=num_experts,
             move_to_device=True,
             compressed_tp8=compressed_tp8,
+            bspm_dir=bspm_dir,
+            expert_ids=expert_ids,
         )
         gate_proj_expert_tensors = routed_weights.routed_gate_proj
         up_proj_expert_tensors = routed_weights.routed_up_proj
@@ -889,16 +947,50 @@ def test_moe_fused(device, use_hardcoded_expert_index, reconfig_moe_cbs, noc_mod
 )
 @pytest.mark.parametrize("reconfig_moe_cbs", [True, False])
 @pytest.mark.parametrize("noc_mode", [ttnn.NOC_MODE.DM_DYNAMIC_NOC])
+@pytest.mark.parametrize(
+    "routed_layer_idx",
+    [
+        ROUTED_EXPERT_LAYER_IDX,
+        *[
+            pytest.param(L, marks=pytest.mark.skip_post_commit)
+            for L in BSPM_LAYER_RANGE
+            if L != ROUTED_EXPERT_LAYER_IDX
+        ],
+    ],
+    ids=lambda L: f"layer{L:02d}",
+)
+@pytest.mark.parametrize(
+    "expert_chunk_start",
+    [
+        0,
+        *[pytest.param(s, marks=pytest.mark.skip_post_commit) for s in range(8, 256, 8)],
+    ],
+    ids=lambda s: f"chunk{s:03d}",
+)
 @pytest.mark.requires_grid_size((13, 10))
 @pytest.mark.timeout(1200)
-def test_moe_fused_with_reduce(bh_2d_mesh_device, reconfig_moe_cbs, noc_mode, get_reference_model_state_dict):
+def test_moe_fused_with_reduce(
+    bh_2d_mesh_device,
+    reconfig_moe_cbs,
+    noc_mode,
+    routed_layer_idx,
+    expert_chunk_start,
+    get_reference_model_state_dict,
+):
     """
     Test fused MoE with reduce_to_one on 4x2 mesh.
 
     Each of 8 devices runs the full fused MoE (routed + shared expert),
     then results are reduced (summed) across all devices to ROOT1.
 
-    Gate is rigged so grouped top-k picks deterministic winners.
+    Gate is rigged so grouped top-k always picks slot indices [0..7]; the 8 cts
+    loaded into those slots are the chunk's real experts.
+
+    Sweeps:
+      - ``expert_chunk_start`` ∈ {0, 8, ..., 248} — which 8 real experts to load
+      - ``routed_layer_idx`` ∈ [3, 61] — which MoE layer to test
+    Non-default chunks/layers are marked skip_post_commit (manual sweep only).
+    Non-zero chunks need real weights (BSPM_DIR + DEEPSEEK_V3_HF_MODEL).
     """
     num_devices = TestConfig.NUM_DEVICES_4x2
     if bh_2d_mesh_device.shape[0] * bh_2d_mesh_device.shape[1] < num_devices:
@@ -915,20 +1007,36 @@ def test_moe_fused_with_reduce(bh_2d_mesh_device, reconfig_moe_cbs, noc_mode, ge
 
     logger.info(f"Testing fused MoE with reduce: K={K}")
 
-    # Fast iteration: load only 32 experts (group 0) and rig routing to stay within that group.
-    num_routed_experts = 32
+    # Load 8 experts at a time. ``expert_chunk_start`` selects which 8 real
+    # experts to load ([N..N+7]); ``routed_layer_idx`` selects which layer.
+    bspm_dir = _optional_bspm_dir()
+    use_real_weights = bspm_dir is not None
+    chunk_start = expert_chunk_start
+    if chunk_start != 0 and not use_real_weights:
+        pytest.skip(f"chunk_start={chunk_start} requires real weights — set BSPM_DIR + DEEPSEEK_V3_HF_MODEL")
+    if routed_layer_idx != ROUTED_EXPERT_LAYER_IDX and not use_real_weights:
+        pytest.skip(f"routed_layer_idx={routed_layer_idx} requires real weights — set BSPM_DIR + DEEPSEEK_V3_HF_MODEL")
+    num_routed_experts = 8
+    expert_ids = list(range(chunk_start, chunk_start + 8))
     state_dict = get_reference_model_state_dict(
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
+        layer_idx=routed_layer_idx,
         is_moe=True,
         seed=RoutedExpert.SEED,
         num_routed_experts=num_routed_experts,
         include_global=False,
+        random_weights=not use_real_weights,
     )
+    if use_real_weights:
+        state_dict = _WritableStateDictOverlay(state_dict)
+        logger.info(f"Using real weights with BSPM from {bspm_dir} (layer={routed_layer_idx})")
+    logger.info(f"Loading 8 experts at slots [0..7] = real expert ids {expert_ids} (layer={routed_layer_idx})")
     winning_groups = [0]
-    winning_experts_by_group = {0: [1, 4, 7, 11, 15, 19, 23, 28]}
+    # Rig so top-k returns slot indices [0..7] — the kernel uses slot indices
+    # to look up loaded weights, not real expert IDs.
+    winning_experts_by_group = {0: [0, 1, 2, 3, 4, 5, 6, 7]}
     expected_expert_ids = rig_moe_gate_for_expected_experts(
         state_dict,
-        ROUTED_EXPERT_LAYER_IDX,
+        routed_layer_idx,
         winning_groups,
         winning_experts_by_group,
     )
@@ -941,9 +1049,11 @@ def test_moe_fused_with_reduce(bh_2d_mesh_device, reconfig_moe_cbs, noc_mode, ge
         create_final_output=False,
         state_dict=state_dict,
         is_moe=True,
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
+        layer_idx=routed_layer_idx,
         compressed_tp8=True,
         num_routed_experts=num_routed_experts,
+        bspm_dir=bspm_dir,
+        expert_ids=expert_ids,
     )
     sender_core = r.ttnn_residual_mcast_src.memory_config().shard_spec.grid.bounding_box().end
     mcast_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), sender_core)])
@@ -955,7 +1065,7 @@ def test_moe_fused_with_reduce(bh_2d_mesh_device, reconfig_moe_cbs, noc_mode, ge
         mesh_mapper=mesh_mapper,
         state_dict=state_dict,
         is_moe=True,
-        layer_idx=ROUTED_EXPERT_LAYER_IDX,
+        layer_idx=routed_layer_idx,
     )
 
     # ── Create SDPA buffers for CB memory overlap (required by fused MoE) ──
@@ -1184,9 +1294,19 @@ def test_moe_fused_with_reduce(bh_2d_mesh_device, reconfig_moe_cbs, noc_mode, ge
     logger.info(f"Reduce output PCC: {pcc_output}")
 
     # --- Reference model comparison ---
+    # When sweeping with chunk_start != 0, alias slot indices [0..7] in the overlay to
+    # real expert ids so the reference DeepseekV3MoE (which fetches its own experts
+    # 0..7 after rigged routing) sees the same weights the device fetched at slots.
+    if use_real_weights and chunk_start != 0:
+        for slot, eid in enumerate(expert_ids):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                slot_key = f"model.layers.{routed_layer_idx}.mlp.experts.{slot}.{proj}.weight"
+                real_key = f"model.layers.{routed_layer_idx}.mlp.experts.{eid}.{proj}.weight"
+                state_dict[slot_key] = state_dict[real_key]
+
     num_experts_in_state_dict = sum(1 for k in state_dict if ".mlp.experts." in k and "gate_proj" in k)
     if num_experts_in_state_dict >= 256:
-        reference_moe, _ = create_reference_moe_model(state_dict, ROUTED_EXPERT_LAYER_IDX)
+        reference_moe, _ = create_reference_moe_model(state_dict, routed_layer_idx)
 
         # Apply RMSNorm (same as B1 fused op does internally)
         x = r.torch_input.float()

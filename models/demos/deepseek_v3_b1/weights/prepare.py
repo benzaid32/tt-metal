@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1191,6 +1192,7 @@ def prepare_moe_routed_experts_bspm_tp8(
     bspm_budget: float = 3.5,
     cache_config: CacheConfig | None = None,
     move_to_device: bool,
+    expert_ids: Sequence[int] | None = None,
 ) -> MoERoutedExpertWeights:
     """Upload MoE routed experts as TP8-sharded CompressedTensor objects.
 
@@ -1243,6 +1245,13 @@ def prepare_moe_routed_experts_bspm_tp8(
     if cache_config is None:
         cache_config = CacheConfig.ephemeral(move_to_device=move_to_device, mesh_shape=_device_mesh_shape(device))
 
+    if expert_ids is not None:
+        effective_ids = list(expert_ids)
+        if len(effective_ids) != num_routed_experts:
+            raise ValueError(f"len(expert_ids)={len(effective_ids)} must equal num_routed_experts={num_routed_experts}")
+    else:
+        effective_ids = list(range(num_routed_experts))
+
     tile_w = 32
     bspm_data = None
     if bspm_path is not None:
@@ -1274,7 +1283,9 @@ def prepare_moe_routed_experts_bspm_tp8(
 
     results: list[list[CompressedTensor]] = [[], [], []]
     for proj_idx, (proj_name, shard_dim, proj_subblock_k, proj_subblock_n) in enumerate(proj_specs):
-        keys = [_key(layer_idx, f"mlp.experts.{e}.{proj_name}.weight") for e in range(num_routed_experts)]
+        # `keys[slot]` resolves to the real-expert weight at slot `slot` in the
+        # uploaded list (kernel's slot index = position in cts_list).
+        keys = [_key(layer_idx, f"mlp.experts.{eid}.{proj_name}.weight") for eid in effective_ids]
         sample_w = state_dict[keys[0]]
         K, N = sample_w.shape[1], sample_w.shape[0]
         if shard_dim == 1:
@@ -1301,11 +1312,12 @@ def prepare_moe_routed_experts_bspm_tp8(
         tiles_w_full_padded = N_padded_full // tile_w
 
         if bspm_data is not None:
-            if num_routed_experts > bspm_data["n_experts"]:
-                raise ValueError(f"Requested {num_routed_experts} experts, but BSPM only has {bspm_data['n_experts']}")
+            max_eid = max(effective_ids)
+            if max_eid >= bspm_data["n_experts"]:
+                raise ValueError(f"max expert_id {max_eid} >= bspm n_experts {bspm_data['n_experts']}")
             all_assignments = [
-                np.ascontiguousarray(bspm_data["codes"][e, proj_idx].reshape(tiles_w_full_padded, tiles_h_full).T)
-                for e in range(num_routed_experts)
+                np.ascontiguousarray(bspm_data["codes"][eid, proj_idx].reshape(tiles_w_full_padded, tiles_h_full).T)
+                for eid in effective_ids
             ]
         else:
             # Uniform fallback: shape matches what the helper would synthesize from `assignment=None`.
@@ -1501,6 +1513,7 @@ def prepare_routed_expert_weights(
     bspm_variant: BspmVariant = BspmVariant.B,
     bspm_budget: float = 3.5,
     compressed_tp8: bool = False,
+    expert_ids: Sequence[int] | None = None,
 ) -> DenseRoutedExpertWeights | MoERoutedExpertWeights:
     """Prepare routed expert weights for one layer (dense: single MLP; MoE: num_routed_experts experts).
 
@@ -1546,6 +1559,7 @@ def prepare_routed_expert_weights(
                 bspm_budget=bspm_budget,
                 cache_config=cache_config,
                 move_to_device=move_to_device,
+                expert_ids=expert_ids,
             )
 
         # --- Legacy BSPM path (full expert, non-TP8) ---
