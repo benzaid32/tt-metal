@@ -86,8 +86,8 @@ sfpi_inline void calculate_div_int32_body(
     // And so qb = (q2<<22 + q1<<11) * (b2<<22 + b1<<11 + b0)
     //           = (q2<<22 * b0) + (q1<<11 * b1<<11) + (q1<<11 * b0)
     sfpi::vFloat q1 = int32_to_float(q & MASK_11, sfpi::RoundMode::NearestEven);
-    sfpi::vFloat q2 = int32_to_float(sfpi::vInt(sfpi::vUint(q) >> 11), sfpi::RoundMode::NearestEven);
-    sfpi::vFloat b1 = int32_to_float(sfpi::vInt(sfpi::vvUint(b) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
+    sfpi::vFloat q2 = int32_to_float(sfpi::vInt(sfpi::vUInt(q) >> 11), sfpi::RoundMode::NearestEven);
+    sfpi::vFloat b1 = int32_to_float(sfpi::vInt(sfpi::vvUInt(b) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat b0 = int32_to_float(b & MASK_11, sfpi::RoundMode::NearestEven);
     q = q << 11;
 
@@ -108,7 +108,7 @@ sfpi_inline void calculate_div_int32_body(
     // Compute correction value in float32.
     sfpi::vFloat correction_f = r_f * inv_b_f;
     sfpi::vFloat b2 = sfpi::int32_to_float(sfpi::vInt(sfpi::vUInt(b) >> 22), sfpi::RoundMode::NearestEven);
-    sfpi::vInt correction = sfpi::float_to_uint16(correction_f, sfpi::RoundMode::NearestEven);
+    sfpi::vInt correction = sfpi::vInt(sfpi::float_to_uint16(correction_f, sfpi::RoundMode::NearestEven));
     correction_f = sfpi::int32_to_float(correction, sfpi::RoundMode::NearestEven);
 
     // correction should fit into 11 bits, thus:

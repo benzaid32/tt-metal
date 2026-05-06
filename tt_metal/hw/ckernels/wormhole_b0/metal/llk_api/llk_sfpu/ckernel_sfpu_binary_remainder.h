@@ -88,13 +88,13 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
 
     // Compute correction: r / b in float32
     sfpi::vFloat correction_f = r_f * inv_b_f;
-    sfpi::vInt correction = sfpi::float_to_uint16(correction_f, sfpi::RoundMode::NearestEven);
+    sfpi::vInt correction = sfpi::vInt(sfpi::float_to_uint16(correction_f, sfpi::RoundMode::NearestEven));
     correction_f = sfpi::int32_to_float(correction, sfpi::RoundMode::NearestEven);
 
     // Recompute b chunks for correction multiplication to reduce register pressure
     b = sfpi::abs(b_signed);
     b0 = int32_to_float(b & MASK_11, sfpi::RoundMode::NearestEven);
-    b1 = int32_to_float(sfpi::vInt(sfpi::vUInt(b)) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
+    b1 = int32_to_float(sfpi::vInt(sfpi::vUInt(b) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat b2 = sfpi::int32_to_float(sfpi::vInt(sfpi::vUInt(b) >> 22), sfpi::RoundMode::NearestEven);
 
     // tmp = correction * (b2<<22 + b1<<11 + b0)
