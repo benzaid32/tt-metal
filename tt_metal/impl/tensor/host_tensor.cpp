@@ -30,8 +30,6 @@ private:
     TensorTopology topology_;
 };
 
-HostTensor::HostTensor() = default;
-
 HostTensor::HostTensor(DistributedHostBuffer buffer, TensorSpec spec, TensorTopology topology) :
     impl(std::make_unique<HostTensorImpl>(std::move(buffer), std::move(spec), std::move(topology))) {}
 

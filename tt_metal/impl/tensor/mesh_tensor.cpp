@@ -54,8 +54,6 @@ private:
     std::shared_ptr<distributed::MeshBuffer> root_mesh_buffer_;
 };
 
-MeshTensor::MeshTensor() = default;
-
 MeshTensor::MeshTensor(MeshTensor&& other) noexcept = default;
 
 MeshTensor& MeshTensor::operator=(MeshTensor&& other) noexcept = default;
