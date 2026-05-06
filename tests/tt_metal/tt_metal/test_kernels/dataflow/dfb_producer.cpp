@@ -6,8 +6,28 @@
 #include "experimental/noc.h"
 #include "experimental/tensor.h"
 #include "api/debug/dprint.h"
+#ifdef ARCH_QUASAR
+#include "experimental/kernel_args.h"
+#include "api/kernel_thread_globals.h"
+#endif
 
 void kernel_main() {
+#ifdef ARCH_QUASAR
+    // Quasar: src_addr is a runtime vararg. Tensor layout (interleaved over DRAM) is
+    // expressed inline via make_interleaved_dspec to avoid needing positional CTAs
+    // (Metal 2.0 KernelSpec only supports named compile_time_arg_bindings).
+    constexpr uint32_t num_entries_per_producer = get_arg(args::num_entries_per_producer);
+    constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
+    constexpr uint32_t consume_all = get_arg(args::consume_all);
+
+    const uint32_t src_addr_base = get_vararg(0);
+    const uint32_t chunk_offset = get_vararg(1);
+    constexpr uint32_t num_producers = get_arg(args::num_producers);
+    const uint32_t producer_idx = get_my_thread_id();
+
+    experimental::DataflowBuffer dfb(dfb::out);
+    experimental::Noc noc;
+#else
     const uint32_t src_addr_base = get_compile_time_arg_val(0);
     const uint32_t num_entries_per_producer = get_compile_time_arg_val(1);
     constexpr uint32_t implicit_sync = get_compile_time_arg_val(2);
@@ -28,17 +48,16 @@ void kernel_main() {
     experimental::DataflowBuffer dfb(0);
     experimental::Noc noc;
 
-    // TODO: Replace with get_thread_idx() kernel API when available
-#ifdef ARCH_QUASAR
-    std::uint64_t hartid;
-    asm volatile("csrr %0, mhartid" : "=r"(hartid));
-    uint32_t producer_idx = static_cast<uint32_t>(__builtin_popcount(producer_mask & ((1u << hartid) - 1u)));
-#else
     uint32_t producer_idx = 0;
 #endif
 
     uint32_t entry_size = dfb.get_entry_size();
+#ifdef ARCH_QUASAR
+    const auto tensor_accessor =
+        TensorAccessor(tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(), src_addr_base, entry_size);
+#else
     const auto tensor_accessor = TensorAccessor(src_args, src_addr_base);
+#endif
 
     for (uint32_t tile_id = 0; tile_id < num_entries_per_producer; tile_id++) {
         const uint32_t page_id = consume_all ? chunk_offset + producer_idx * num_entries_per_producer + tile_id

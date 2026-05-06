@@ -6,8 +6,28 @@
 #include "experimental/noc.h"
 #include "experimental/tensor.h"
 #include "api/debug/dprint.h"
+#ifdef ARCH_QUASAR
+#include "experimental/kernel_args.h"
+#include "api/kernel_thread_globals.h"
+#endif
 
 void kernel_main() {
+#ifdef ARCH_QUASAR
+    // Quasar: dst_addr is a runtime vararg. Tensor layout (interleaved over DRAM) is
+    // expressed inline via make_interleaved_dspec to avoid needing positional CTAs
+    // (Metal 2.0 KernelSpec only supports named compile_time_arg_bindings).
+    constexpr uint32_t num_entries_per_consumer = get_arg(args::num_entries_per_consumer);
+    constexpr uint32_t blocked_consumer = get_arg(args::blocked_consumer);
+    constexpr uint32_t implicit_sync = get_arg(args::implicit_sync);
+
+    const uint32_t dst_addr_base = get_vararg(0);
+    const uint32_t chunk_offset = get_vararg(1);
+    constexpr uint32_t num_consumers = get_arg(args::num_consumers);
+    const uint32_t consumer_idx = get_my_thread_id();
+
+    experimental::DataflowBuffer dfb(dfb::in);
+    experimental::Noc noc;
+#else
     const uint32_t dst_addr_base = get_compile_time_arg_val(0);
     const uint32_t num_entries_per_consumer = get_compile_time_arg_val(1);
     const uint32_t blocked_consumer = get_compile_time_arg_val(2);
@@ -24,12 +44,6 @@ void kernel_main() {
     experimental::DataflowBuffer dfb(logical_dfb_id);
     experimental::Noc noc;
 
-    // TODO: Replace with get_thread_idx() kernel API when available
-#ifdef ARCH_QUASAR
-    std::uint64_t hartid;
-    asm volatile("csrr %0, mhartid" : "=r"(hartid));
-    uint32_t consumer_idx = static_cast<uint32_t>(__builtin_popcount(consumer_mask & ((1u << hartid) - 1u)));
-#else
     uint32_t consumer_idx = 0;
 #endif
 
@@ -37,7 +51,12 @@ void kernel_main() {
     // ENDL(); DEVICE_PRINT("consumer_idx: {} num_entries_per_consumer: {}\n", consumer_idx, num_entries_per_consumer);
 
     uint32_t entry_size = dfb.get_entry_size();
+#ifdef ARCH_QUASAR
+    const auto tensor_accessor =
+        TensorAccessor(tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(), dst_addr_base, entry_size);
+#else
     const auto tensor_accessor = TensorAccessor(dst_args, dst_addr_base);
+#endif
 
     for (uint32_t tile_id = 0; tile_id < num_entries_per_consumer; tile_id++) {
         uint32_t page_id = 0;
