@@ -87,7 +87,7 @@ sfpi_inline void calculate_div_int32_body(
     //           = (q2<<22 * b0) + (q1<<11 * b1<<11) + (q1<<11 * b0)
     sfpi::vFloat q1 = int32_to_float(q & MASK_11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat q2 = int32_to_float(sfpi::vInt(sfpi::vUInt(q) >> 11), sfpi::RoundMode::NearestEven);
-    sfpi::vFloat b1 = int32_to_float(sfpi::vInt(sfpi::vvUInt(b) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
+    sfpi::vFloat b1 = int32_to_float(sfpi::vInt(sfpi::vUInt(b) >> 11) & MASK_11, sfpi::RoundMode::NearestEven);
     sfpi::vFloat b0 = int32_to_float(b & MASK_11, sfpi::RoundMode::NearestEven);
     q = q << 11;
 
