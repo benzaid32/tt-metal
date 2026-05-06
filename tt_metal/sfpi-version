@@ -1,13 +1,14 @@
-# sfpi release 7.46.0
+# sfpi trial 7.46.0-exman-40182
+
+		#######################################
+		###   NOT A RELEASE, DO NOT DEPLOY  ###
+		#######################################
 
 sfpi_repo='https://github.com/tenstorrent/sfpi'
-sfpi_version='7.46.0'
-sfpi_base=''
-sfpi_build='555'
+sfpi_version='7.46.0-exman-40182'
+sfpi_base='7.46.0'
+sfpi_build='567'
 sfpi_hashtype='sha256'
-sfpi_aarch64_debian_txz_hash='a80138a88bcfa8428fd97321873e6b467d3a02699e0c8323b0cca5d84aebef54'
-sfpi_aarch64_debian_deb_hash='7561b9553d510825202fa4e73e02ae2fbf2d0e1a9d1bf0446d616e3e036ede18'
-sfpi_x86_64_debian_txz_hash='a799799aef5a79c00709d84ba9cd89662df1265e8ae9a5a15698994063fedfee'
-sfpi_x86_64_debian_deb_hash='60b062157be650e2e43aaeaf4e7ad4e52fb4a0bec78525304451e22e5420df03'
-sfpi_x86_64_fedora_txz_hash='441ff4954f5c28a067401f0343f23ad5ec47f6bf42e16b8c5c91da7d625993df'
-sfpi_x86_64_fedora_rpm_hash='71798f7c0233c41df8cce17b205764e6aef45bd03845a933839560846cf605f7'
+sfpi_x86_64_debian_txz_hash='3fcbd3a3a3718f23a4bec6ecfca942d5a681d97813cad0edcb67bb6216d2c4a9'
+sfpi_x86_64_debian_deb_hash='5c54d0f5fc9b67d9998c7154cd418bf00abf6ffccb7eac76f6b6d3da7ab8a42f'
+sfpi_x86_64_fedora_rpm_hash='24f7aa7382ba653a434927856c345e3d3cacb47d7332f6890725c5a4ba1260e3'
