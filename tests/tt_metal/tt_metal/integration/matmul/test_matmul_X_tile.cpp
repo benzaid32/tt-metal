@@ -117,71 +117,415 @@ void set_math_fid_masks(uint16_t& math_fid_mask, MathFidelity math_fidelity = Ma
     }
 }
 
-// Shared state for the matmul_tile_{quasar,legacy} program builders. Captures the
-// derived sizing and the DRAM buffers used by both arch paths so we can build them
-// once in setup_matmul_tile_context() and verify them once in verify_matmul_tile_output().
-struct MatmulTileContext {
-    // Derived sizing
-    uint32_t M, K, N;
-    uint32_t num_tiles;
-    uint32_t single_tile_size_bfp16b;
-    uint32_t single_tile_size_out0;
-    uint32_t num_input_tiles;
-    size_t dram_buffer_size_bfp16b;
-    size_t dram_buffer_size_out0;
-
-    // DRAM buffers
-    std::shared_ptr<distributed::MeshBuffer> src0_dram_buffer;
-    std::shared_ptr<distributed::MeshBuffer> src1_dram_buffer;
-    std::shared_ptr<distributed::MeshBuffer> dst_dram_buffer;
-};
-
-static MatmulTileContext setup_matmul_tile_context(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const MatmulTileConfig& cfg) {
-    MatmulTileContext ctx;
-    ctx.M = cfg.M;
-    ctx.K = cfg.K;
-    ctx.N = cfg.N;
-    // num_tile == M == N == K in the case of multi_tile, conveniently they were all the same!!
-    // for single_tile case, num_tile = 1
-    ctx.num_tiles = ctx.M * ctx.K;
-    constexpr uint32_t single_tile_size_fp32 = 4 * 32 * 32;  // Single 32x32 tile size for Float32
-    ctx.single_tile_size_bfp16b = 2 * 32 * 32;               // Single 32x32 tile size for Float16_b / Uint16
-    ctx.single_tile_size_out0 = cfg.fp32_dest_acc_en ? single_tile_size_fp32 : ctx.single_tile_size_bfp16b;
-    ctx.dram_buffer_size_bfp16b = ctx.num_tiles * ctx.single_tile_size_bfp16b;
-    ctx.dram_buffer_size_out0 = ctx.num_tiles * ctx.single_tile_size_out0;
-    ctx.num_input_tiles = 2 * ctx.M;
-
-    distributed::DeviceLocalBufferConfig input_buffer_config = {
-        .page_size = ctx.dram_buffer_size_bfp16b, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig input_replicated_buffer_config = {.size = ctx.dram_buffer_size_bfp16b};
-
-    distributed::DeviceLocalBufferConfig output_buffer_config = {
-        .page_size = ctx.dram_buffer_size_out0, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig output_replicated_buffer_config = {.size = ctx.dram_buffer_size_out0};
-
-    ctx.src0_dram_buffer =
-        distributed::MeshBuffer::create(input_replicated_buffer_config, input_buffer_config, mesh_device.get());
-    ctx.src1_dram_buffer =
-        distributed::MeshBuffer::create(input_replicated_buffer_config, input_buffer_config, mesh_device.get());
-    ctx.dst_dram_buffer =
-        distributed::MeshBuffer::create(output_replicated_buffer_config, output_buffer_config, mesh_device.get());
-
-    return ctx;
-}
-
-static void verify_matmul_tile_output(
+void matmul_tile(
     tt_metal::MeshDispatchFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const MatmulTileConfig& cfg,
-    vector<bfloat16> tensor_vals,
-    const MatmulTileContext& ctx) {
+    vector<uint32_t> activations,
+    vector<uint32_t> weights,
+    vector<bfloat16> tensor_vals) {
+    const bool is_quasar = MetalContext::instance().get_cluster().arch() == ARCH::QUASAR;
+
+    CoreCoord core = {0, 0};
+
+    // num_tile == M == N == K in the case of multi_tile, conveniently they were all the same!!
+    // for single_tile case, num_tile = 1
+    uint32_t M = cfg.M;
+    uint32_t K = cfg.K;
+    uint32_t N = cfg.N;
+    uint32_t num_tiles = M * K;                      // only if M = K = N
+    uint32_t single_tile_size_fp32 = 4 * 32 * 32;    // Single 32x32 tile size for Float32
+    uint32_t single_tile_size_bfp16b = 2 * 32 * 32;  // Single 32x32 tile size for Float16_b / Uint16
+    uint32_t single_tile_size_out0 = cfg.fp32_dest_acc_en ? single_tile_size_fp32 : single_tile_size_bfp16b;
+    const size_t dram_buffer_size_bfp16b = num_tiles * single_tile_size_bfp16b;
+    const size_t dram_buffer_size_out0 = num_tiles * single_tile_size_out0;
+
+    distributed::DeviceLocalBufferConfig input_buffer_config = {
+        .page_size = dram_buffer_size_bfp16b, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
+    distributed::ReplicatedBufferConfig input_replicated_buffer_config = {.size = dram_buffer_size_bfp16b};
+
+    distributed::DeviceLocalBufferConfig output_buffer_config = {
+        .page_size = dram_buffer_size_out0, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
+    distributed::ReplicatedBufferConfig output_replicated_buffer_config = {.size = dram_buffer_size_out0};
+
+    auto src0_dram_buffer =
+        distributed::MeshBuffer::create(input_replicated_buffer_config, input_buffer_config, mesh_device.get());
+    auto src1_dram_buffer =
+        distributed::MeshBuffer::create(input_replicated_buffer_config, input_buffer_config, mesh_device.get());
+    auto dst_dram_buffer =
+        distributed::MeshBuffer::create(output_replicated_buffer_config, output_buffer_config, mesh_device.get());
+
+    uint32_t num_input_tiles = 2 * M;
+
+    std::map<std::string, std::string> compute_defines;
+    compute_defines["WITH_DT"] = cfg.with_dt ? "1" : "0";
+    compute_defines["TEST_INIT_SHORT"] = cfg.test_init_short ? "1" : "0";
+    if (cfg.fp32_dest_acc_en) {
+        compute_defines["DST_ACCUM_MODE"] = "1";
+    }
+
+    // Bias / dummy buffers for legacy with_bias / test_init_short paths only;
+    // Quasar does not support those configs yet.
+    std::shared_ptr<distributed::MeshBuffer> src2_dram_buffer;
+    std::shared_ptr<distributed::MeshBuffer> dst1_dram_buffer;
+
+    if (is_quasar) {
+        const experimental::metal2_host_api::NodeCoord node{
+            static_cast<uint32_t>(core.x), static_cast<uint32_t>(core.y)};
+
+        constexpr const char* SRC0_DFB = "src0_dfb";
+        constexpr const char* SRC1_DFB = "src1_dfb";
+        constexpr const char* DST_DFB = "dst_dfb";
+        constexpr const char* READER = "reader";
+        constexpr const char* WRITER = "writer";
+        constexpr const char* COMPUTE = "compute";
+
+        // Legacy DataflowBufferConfig used enable_implicit_sync = false on all DFBs.
+        experimental::metal2_host_api::DataflowBufferSpec src0_dfb_spec{
+            .unique_id = SRC0_DFB,
+            .entry_size = single_tile_size_bfp16b,
+            .num_entries = num_input_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+            .disable_implicit_sync = true,
+        };
+        experimental::metal2_host_api::DataflowBufferSpec src1_dfb_spec{
+            .unique_id = SRC1_DFB,
+            .entry_size = single_tile_size_bfp16b,
+            .num_entries = num_input_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+            .disable_implicit_sync = true,
+        };
+        experimental::metal2_host_api::DataflowBufferSpec dst_dfb_spec{
+            .unique_id = DST_DFB,
+            .entry_size = single_tile_size_out0,
+            .num_entries = num_tiles,
+            .data_format_metadata = cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+            .disable_implicit_sync = true,
+        };
+
+        experimental::metal2_host_api::KernelSpec reader_spec{
+            .unique_id = READER,
+            .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{cfg.reader_kernel},
+            .num_threads = 1,
+            .dfb_bindings =
+                {{
+                     .dfb_spec_name = SRC0_DFB,
+                     .local_accessor_name = "in0",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = SRC1_DFB,
+                     .local_accessor_name = "in1",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 }},
+            // reader_matmul_with_bias_blocked.cpp consumes 10 varargs (with the 10th being with_bias).
+            .runtime_arguments_schema = {.num_runtime_varargs = 10},
+            .config_spec =
+                experimental::metal2_host_api::DataMovementConfiguration{
+                    .gen2_data_movement_config =
+                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+        };
+
+        experimental::metal2_host_api::KernelSpec writer_spec{
+            .unique_id = WRITER,
+            .source =
+                experimental::metal2_host_api::KernelSpec::SourceFilePath{"tt_metal/kernels/dataflow/writer_unary.cpp"},
+            .num_threads = 1,
+            .dfb_bindings = {{
+                .dfb_spec_name = DST_DFB,
+                .local_accessor_name = "in",
+                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+            }},
+            .runtime_arguments_schema = {.num_runtime_varargs = 3},
+            .config_spec =
+                experimental::metal2_host_api::DataMovementConfiguration{
+                    .gen2_data_movement_config =
+                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+        };
+
+        // The Quasar matmul_block.cpp kernel uses named CTAs. Map cfg.compute_kernel_args (positional)
+        // to named CTAs via the canonical {block_tile_dim, dst_tile_rows, dst_tile_cols, block_cnt,
+        // in0_block_tile_cnt, in1_block_tile_cnt, out_block_tile_cnt} ordering.
+        TT_FATAL(
+            cfg.compute_kernel_args.size() == 7,
+            "Quasar matmul_block expects 7 compile-time args but got {}",
+            cfg.compute_kernel_args.size());
+        experimental::metal2_host_api::KernelSpec::CompileTimeArgBindings compute_cta_bindings{
+            {"block_tile_dim", cfg.compute_kernel_args[0]},
+            {"dst_tile_rows", cfg.compute_kernel_args[1]},
+            {"dst_tile_cols", cfg.compute_kernel_args[2]},
+            {"block_cnt", cfg.compute_kernel_args[3]},
+            {"in0_block_tile_cnt", cfg.compute_kernel_args[4]},
+            {"in1_block_tile_cnt", cfg.compute_kernel_args[5]},
+            {"out_block_tile_cnt", cfg.compute_kernel_args[6]},
+        };
+
+        experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines compute_define_list;
+        for (const auto& [k, v] : compute_defines) {
+            compute_define_list.emplace_back(k, v);
+        }
+
+        experimental::metal2_host_api::KernelSpec compute_spec{
+            .unique_id = COMPUTE,
+            .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{cfg.compute_kernel},
+            .num_threads = 1,
+            .compiler_options = {.defines = std::move(compute_define_list)},
+            .dfb_bindings =
+                {{
+                     .dfb_spec_name = SRC0_DFB,
+                     .local_accessor_name = "in0",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = SRC1_DFB,
+                     .local_accessor_name = "in1",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = DST_DFB,
+                     .local_accessor_name = "out",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 }},
+            .compile_time_arg_bindings = compute_cta_bindings,
+            .config_spec =
+                experimental::metal2_host_api::ComputeConfiguration{
+                    .math_fidelity = cfg.math_fidelity,
+                    .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
+                    .dst_full_sync_en = cfg.dst_full_sync_en,
+                },
+        };
+
+        experimental::metal2_host_api::WorkUnitSpec wu{
+            .unique_id = "main",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = node,
+        };
+
+        experimental::metal2_host_api::ProgramSpec spec{
+            .program_id = "matmul_X_tile",
+            .kernels = {reader_spec, writer_spec, compute_spec},
+            .dataflow_buffers = {src0_dfb_spec, src1_dfb_spec, dst_dfb_spec},
+            .work_units = {wu},
+        };
+
+        Program program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
+
+        fixture->WriteBuffer(mesh_device, src0_dram_buffer, activations);
+        fixture->WriteBuffer(mesh_device, src1_dram_buffer, weights);
+
+        // Build reader runtime args (matches reader_matmul_with_bias_blocked.cpp Quasar varargs ordering).
+        const bool single_tile = !(M > 1 || N > 1 || K > 1);
+        std::vector<uint32_t> reader_args =
+            single_tile
+                ? std::vector<
+                      uint32_t>{src0_dram_buffer->address(), 0u, src1_dram_buffer->address(), 0u, 1u, 1u, 1u, static_cast<uint32_t>(1 * single_tile_size_bfp16b), static_cast<uint32_t>(1 * single_tile_size_bfp16b), 0u}
+                : std::vector<uint32_t>{
+                      src0_dram_buffer->address(),
+                      0u,
+                      src1_dram_buffer->address(),
+                      0u,
+                      K,
+                      M,
+                      N,
+                      static_cast<uint32_t>(M * single_tile_size_bfp16b),
+                      static_cast<uint32_t>(N * single_tile_size_bfp16b),
+                      static_cast<uint32_t>(cfg.with_bias),
+                  };
+
+        experimental::metal2_host_api::ProgramRunParams params;
+        params.kernel_run_params = {
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = READER,
+                .runtime_varargs = {{node, reader_args}},
+            },
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = WRITER,
+                .runtime_varargs = {{node, {dst_dram_buffer->address(), 0u, num_tiles}}},
+            },
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = COMPUTE,
+            },
+        };
+        experimental::metal2_host_api::SetProgramRunParameters(program, params);
+
+        auto* device = mesh_device->get_devices()[0];
+        tt::tt_metal::detail::LaunchProgram(device, program, /*wait_until_cores_done=*/true);
+    } else {
+        distributed::MeshWorkload workload;
+        auto zero_coord = distributed::MeshCoordinate(0, 0);
+        auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+        tt_metal::Program program = tt_metal::CreateProgram();
+        workload.add_program(device_range, std::move(program));
+        auto& program_ = workload.get_programs().at(device_range);
+
+        uint32_t src0_cb_index = 0;
+        tt_metal::CircularBufferConfig cb_src0_config =
+            tt_metal::CircularBufferConfig(
+                num_input_tiles * single_tile_size_bfp16b, {{src0_cb_index, tt::DataFormat::Float16_b}})
+                .set_page_size(src0_cb_index, single_tile_size_bfp16b);
+        tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
+
+        uint32_t src1_cb_index = 1;
+        tt_metal::CircularBufferConfig cb_src1_config =
+            tt_metal::CircularBufferConfig(
+                num_input_tiles * single_tile_size_bfp16b, {{src1_cb_index, tt::DataFormat::Float16_b}})
+                .set_page_size(src1_cb_index, single_tile_size_bfp16b);
+        tt_metal::CreateCircularBuffer(program_, core, cb_src1_config);
+
+        if (cfg.with_bias) {  // with_bias only when M, N, or K > 1
+            distributed::DeviceLocalBufferConfig bias_buffer_config = {
+                .page_size = single_tile_size_bfp16b * N,
+                .buffer_type = tt_metal::BufferType::DRAM,
+                .bottom_up = false};
+            distributed::ReplicatedBufferConfig bias_replicated_buffer_config = {.size = single_tile_size_bfp16b * N};
+            src2_dram_buffer =
+                distributed::MeshBuffer::create(bias_replicated_buffer_config, bias_buffer_config, mesh_device.get());
+
+            uint32_t src2_cb_index = 2;
+            tt_metal::CircularBufferConfig cb_src2_config =
+                tt_metal::CircularBufferConfig(
+                    num_input_tiles * single_tile_size_bfp16b, {{src2_cb_index, tt::DataFormat::Float16_b}})
+                    .set_page_size(src2_cb_index, single_tile_size_bfp16b);
+            tt_metal::CreateCircularBuffer(program_, core, cb_src2_config);
+        } else if (cfg.test_init_short) {  // This will be dummy input in uint16_t
+            uint32_t in2_id = 2;
+            uint32_t out1_id = 17;
+
+            distributed::DeviceLocalBufferConfig dummy_buffer_config = {
+                .page_size = single_tile_size_bfp16b * N,
+                .buffer_type = tt_metal::BufferType::DRAM,
+                .bottom_up = false};
+            distributed::ReplicatedBufferConfig dummy_replicated_buffer_config = {.size = single_tile_size_bfp16b * N};
+            // This will be srcB in uint16_t
+            src2_dram_buffer =
+                distributed::MeshBuffer::create(dummy_replicated_buffer_config, dummy_buffer_config, mesh_device.get());
+
+            // This will be dummy output in uint16_t
+            dst1_dram_buffer =
+                distributed::MeshBuffer::create(dummy_replicated_buffer_config, dummy_buffer_config, mesh_device.get());
+
+            tt_metal::CircularBufferConfig cb_src2_config =
+                tt_metal::CircularBufferConfig(
+                    num_input_tiles * single_tile_size_bfp16b, {{in2_id, tt::DataFormat::UInt16}})
+                    .set_page_size(in2_id, single_tile_size_bfp16b);
+            tt_metal::CreateCircularBuffer(program_, core, cb_src2_config);
+
+            tt_metal::CircularBufferConfig cb_dst1_config =
+                tt_metal::CircularBufferConfig(
+                    num_input_tiles * single_tile_size_bfp16b, {{out1_id, tt::DataFormat::UInt16}})
+                    .set_page_size(out1_id, single_tile_size_bfp16b);
+            tt_metal::CreateCircularBuffer(program_, core, cb_dst1_config);
+        }
+
+        uint32_t output_cb_index = 16;
+        vector<uint32_t> reader_l1_args;
+        if (M > 1 || N > 1 || K > 1) {
+            uint32_t intermediate_cb_index = 24;
+            std::map<uint8_t, tt::DataFormat> partials_and_out_data_format_spec = {
+                {output_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)},
+                {intermediate_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)}};
+
+            tt_metal::CircularBufferConfig cb_output_config =
+                tt_metal::CircularBufferConfig(dram_buffer_size_out0, partials_and_out_data_format_spec)
+                    .set_page_size(output_cb_index, single_tile_size_out0)
+                    .set_page_size(intermediate_cb_index, single_tile_size_out0);
+            tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
+
+            reader_l1_args = {
+                src0_dram_buffer->address(),
+                0,
+                src1_dram_buffer->address(),
+                0,
+                (std::uint32_t)K,
+                (std::uint32_t)M,
+                (std::uint32_t)N,
+                (std::uint32_t)(M * single_tile_size_bfp16b),
+                (std::uint32_t)(N * single_tile_size_bfp16b),
+                cfg.with_bias};
+        } else {
+            uint32_t num_output_tiles = 2;
+            tt_metal::CircularBufferConfig cb_output_config =
+                tt_metal::CircularBufferConfig(
+                    num_output_tiles * single_tile_size_out0,
+                    {{output_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)}})
+                    .set_page_size(output_cb_index, single_tile_size_out0);
+            tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
+
+            reader_l1_args = {
+                src0_dram_buffer->address(),
+                0,
+                src1_dram_buffer->address(),
+                0,
+                1,
+                1,
+                1,
+                1 * single_tile_size_bfp16b,
+                1 * single_tile_size_bfp16b};
+        }
+
+        auto mm_reader_kernel = tt_metal::CreateKernel(
+            program_,
+            cfg.reader_kernel,
+            core,
+            tt_metal::DataMovementConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
+
+        auto unary_writer_kernel = tt_metal::CreateKernel(
+            program_,
+            "tt_metal/kernels/dataflow/writer_unary.cpp",
+            core,
+            tt_metal::DataMovementConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
+
+        tt_metal::CreateKernel(
+            program_,
+            cfg.compute_kernel,
+            core,
+            tt_metal::ComputeConfig{
+                .math_fidelity = cfg.math_fidelity,
+                .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
+                .dst_full_sync_en = cfg.dst_full_sync_en,
+                .compile_args = cfg.compute_kernel_args,
+                .defines = compute_defines});
+
+        fixture->WriteBuffer(mesh_device, src0_dram_buffer, activations);
+        fixture->WriteBuffer(mesh_device, src1_dram_buffer, weights);
+
+        if (cfg.with_bias || cfg.test_init_short) {
+            vector<uint32_t> bias(N * 512, 0);
+            fixture->WriteBuffer(mesh_device, src2_dram_buffer, bias);
+
+            vector<uint32_t> bias_args = {
+                src2_dram_buffer->address(), 0, (std::uint32_t)N, (std::uint32_t)(N * single_tile_size_bfp16b)};
+
+            for (uint32_t arg : bias_args) {
+                reader_l1_args.push_back(arg);
+            }
+        }
+
+        tt_metal::SetRuntimeArgs(program_, mm_reader_kernel, core, reader_l1_args);
+
+        tt_metal::SetRuntimeArgs(
+            program_,
+            unary_writer_kernel,
+            core,
+            {dst_dram_buffer->address(), 0, num_tiles});  // this is M * N in the multi_tile case !!
+
+        fixture->RunProgram(mesh_device, workload);
+    }
+
     // This is tilized result, will not be modified
     std::vector<uint32_t> result_vec;
-    fixture->ReadBuffer(mesh_device, ctx.dst_dram_buffer, result_vec);
+    fixture->ReadBuffer(mesh_device, dst_dram_buffer, result_vec);
 
     std::vector<bfloat16> golden = std::move(tensor_vals);
-    std::vector<bfloat16> golden_tilized = tilize_swizzled(golden, ctx.M * 32, ctx.N * 32);
+    std::vector<bfloat16> golden_tilized = tilize_swizzled(golden, M * 32, N * 32);
     std::vector<bfloat16> golden_tilized_single =
         convert_layout_tile_swizzled_to_tile_nfaces(tt::stl::make_const_span(golden_tilized));
 
@@ -202,9 +546,16 @@ static void verify_matmul_tile_output(
     EXPECT_EQ(golden_packed.size(), result_vec.size());
     EXPECT_EQ(golden_packed, result_vec);
 
-    ctx.src0_dram_buffer->deallocate();
-    ctx.src1_dram_buffer->deallocate();
-    ctx.dst_dram_buffer->deallocate();
+    src0_dram_buffer->deallocate();
+    src1_dram_buffer->deallocate();
+    // Skip deallocation on Quasar — these buffers were never created (see above)
+    if ((cfg.with_bias || cfg.test_init_short) && !is_quasar) {
+        if (cfg.test_init_short) {
+            dst1_dram_buffer->deallocate();
+        }
+        src2_dram_buffer->deallocate();
+    }
+    dst_dram_buffer->deallocate();
 
     log_info(
         tt::LogTest,
@@ -212,419 +563,6 @@ static void verify_matmul_tile_output(
         cfg.math_fidelity,
         cfg.fp32_dest_acc_en,
         cfg.dst_full_sync_en);
-}
-
-// Metal 2.0 (Quasar) implementation. See matmul_tile() for the dispatcher.
-static void matmul_tile_quasar(
-    tt_metal::MeshDispatchFixture* fixture,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const MatmulTileConfig& cfg,
-    vector<uint32_t>& activations,
-    vector<uint32_t>& weights,
-    vector<bfloat16> tensor_vals) {
-    auto ctx = setup_matmul_tile_context(mesh_device, cfg);
-
-    const experimental::metal2_host_api::NodeCoord node{0, 0};
-
-    constexpr const char* SRC0_DFB = "src0_dfb";
-    constexpr const char* SRC1_DFB = "src1_dfb";
-    constexpr const char* DST_DFB = "dst_dfb";
-    constexpr const char* READER = "reader";
-    constexpr const char* WRITER = "writer";
-    constexpr const char* COMPUTE = "compute";
-
-    // Legacy DataflowBufferConfig used enable_implicit_sync = false on all DFBs.
-    experimental::metal2_host_api::DataflowBufferSpec src0_dfb_spec{
-        .unique_id = SRC0_DFB,
-        .entry_size = ctx.single_tile_size_bfp16b,
-        .num_entries = ctx.num_input_tiles,
-        .data_format_metadata = tt::DataFormat::Float16_b,
-        .disable_implicit_sync = true,
-    };
-    experimental::metal2_host_api::DataflowBufferSpec src1_dfb_spec{
-        .unique_id = SRC1_DFB,
-        .entry_size = ctx.single_tile_size_bfp16b,
-        .num_entries = ctx.num_input_tiles,
-        .data_format_metadata = tt::DataFormat::Float16_b,
-        .disable_implicit_sync = true,
-    };
-    experimental::metal2_host_api::DataflowBufferSpec dst_dfb_spec{
-        .unique_id = DST_DFB,
-        .entry_size = ctx.single_tile_size_out0,
-        .num_entries = ctx.num_tiles,
-        .data_format_metadata = cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
-        .disable_implicit_sync = true,
-    };
-
-    experimental::metal2_host_api::KernelSpec reader_spec{
-        .unique_id = READER,
-        .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{cfg.reader_kernel},
-        .num_threads = 1,
-        .dfb_bindings =
-            {{
-                 .dfb_spec_name = SRC0_DFB,
-                 .local_accessor_name = "in0",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = SRC1_DFB,
-                 .local_accessor_name = "in1",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             }},
-        // reader_matmul_with_bias_blocked.cpp consumes 10 varargs (with the 10th being with_bias).
-        .runtime_arguments_schema = {.num_runtime_varargs = 10},
-        .config_spec =
-            experimental::metal2_host_api::DataMovementConfiguration{
-                .gen2_data_movement_config =
-                    experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-    };
-
-    experimental::metal2_host_api::KernelSpec writer_spec{
-        .unique_id = WRITER,
-        .source =
-            experimental::metal2_host_api::KernelSpec::SourceFilePath{"tt_metal/kernels/dataflow/writer_unary.cpp"},
-        .num_threads = 1,
-        .dfb_bindings = {{
-            .dfb_spec_name = DST_DFB,
-            .local_accessor_name = "in",
-            .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-            .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-        }},
-        .runtime_arguments_schema = {.num_runtime_varargs = 3},
-        .config_spec =
-            experimental::metal2_host_api::DataMovementConfiguration{
-                .gen2_data_movement_config =
-                    experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-    };
-
-    // The Quasar matmul_block.cpp kernel uses named CTAs. Map cfg.compute_kernel_args (positional)
-    // to named CTAs via the canonical {block_tile_dim, dst_tile_rows, dst_tile_cols, block_cnt,
-    // in0_block_tile_cnt, in1_block_tile_cnt, out_block_tile_cnt} ordering.
-    TT_FATAL(
-        cfg.compute_kernel_args.size() == 7,
-        "Quasar matmul_block expects 7 compile-time args but got {}",
-        cfg.compute_kernel_args.size());
-    experimental::metal2_host_api::KernelSpec::CompileTimeArgBindings compute_cta_bindings{
-        {"block_tile_dim", cfg.compute_kernel_args[0]},
-        {"dst_tile_rows", cfg.compute_kernel_args[1]},
-        {"dst_tile_cols", cfg.compute_kernel_args[2]},
-        {"block_cnt", cfg.compute_kernel_args[3]},
-        {"in0_block_tile_cnt", cfg.compute_kernel_args[4]},
-        {"in1_block_tile_cnt", cfg.compute_kernel_args[5]},
-        {"out_block_tile_cnt", cfg.compute_kernel_args[6]},
-    };
-
-    experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines compute_defines = {
-        {"WITH_DT", cfg.with_dt ? "1" : "0"},
-        {"TEST_INIT_SHORT", cfg.test_init_short ? "1" : "0"},
-    };
-    if (cfg.fp32_dest_acc_en) {
-        compute_defines.emplace_back("DST_ACCUM_MODE", "1");
-    }
-
-    experimental::metal2_host_api::KernelSpec compute_spec{
-        .unique_id = COMPUTE,
-        .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{cfg.compute_kernel},
-        .num_threads = 1,
-        .compiler_options = {.defines = compute_defines},
-        .dfb_bindings =
-            {{
-                 .dfb_spec_name = SRC0_DFB,
-                 .local_accessor_name = "in0",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = SRC1_DFB,
-                 .local_accessor_name = "in1",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = DST_DFB,
-                 .local_accessor_name = "out",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             }},
-        .compile_time_arg_bindings = compute_cta_bindings,
-        .config_spec =
-            experimental::metal2_host_api::ComputeConfiguration{
-                .math_fidelity = cfg.math_fidelity,
-                .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
-                .dst_full_sync_en = cfg.dst_full_sync_en,
-            },
-    };
-
-    experimental::metal2_host_api::WorkUnitSpec wu{
-        .unique_id = "main",
-        .kernels = {READER, WRITER, COMPUTE},
-        .target_nodes = node,
-    };
-
-    experimental::metal2_host_api::ProgramSpec spec{
-        .program_id = "matmul_X_tile",
-        .kernels = {reader_spec, writer_spec, compute_spec},
-        .dataflow_buffers = {src0_dfb_spec, src1_dfb_spec, dst_dfb_spec},
-        .work_units = {wu},
-    };
-
-    Program program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
-
-    fixture->WriteBuffer(mesh_device, ctx.src0_dram_buffer, activations);
-    fixture->WriteBuffer(mesh_device, ctx.src1_dram_buffer, weights);
-
-    // Build reader runtime args (matches reader_matmul_with_bias_blocked.cpp Quasar varargs ordering).
-    bool single_tile = !(ctx.M > 1 || ctx.N > 1 || ctx.K > 1);
-    std::vector<uint32_t> reader_args =
-        single_tile
-            ? std::vector<
-                  uint32_t>{ctx.src0_dram_buffer->address(), 0u, ctx.src1_dram_buffer->address(), 0u, 1u, 1u, 1u, static_cast<uint32_t>(1 * ctx.single_tile_size_bfp16b), static_cast<uint32_t>(1 * ctx.single_tile_size_bfp16b), 0u}
-            : std::vector<uint32_t>{
-                  ctx.src0_dram_buffer->address(),
-                  0u,
-                  ctx.src1_dram_buffer->address(),
-                  0u,
-                  ctx.K,
-                  ctx.M,
-                  ctx.N,
-                  static_cast<uint32_t>(ctx.M * ctx.single_tile_size_bfp16b),
-                  static_cast<uint32_t>(ctx.N * ctx.single_tile_size_bfp16b),
-                  static_cast<uint32_t>(cfg.with_bias),
-              };
-
-    experimental::metal2_host_api::ProgramRunParams params;
-    params.kernel_run_params = {
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = READER,
-            .runtime_varargs = {{node, reader_args}},
-        },
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = WRITER,
-            .runtime_varargs = {{node, {ctx.dst_dram_buffer->address(), 0u, ctx.num_tiles}}},
-        },
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = COMPUTE,
-        },
-    };
-    experimental::metal2_host_api::SetProgramRunParameters(program, params);
-
-    auto* device = mesh_device->get_devices()[0];
-    tt::tt_metal::detail::LaunchProgram(device, program, /*wait_until_cores_done=*/true);
-
-    verify_matmul_tile_output(fixture, mesh_device, cfg, std::move(tensor_vals), ctx);
-}
-
-// Legacy (WH/BH) implementation. See matmul_tile() for the dispatcher.
-static void matmul_tile_legacy(
-    tt_metal::MeshDispatchFixture* fixture,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const MatmulTileConfig& cfg,
-    vector<uint32_t>& activations,
-    vector<uint32_t>& weights,
-    vector<bfloat16> tensor_vals) {
-    auto ctx = setup_matmul_tile_context(mesh_device, cfg);
-
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    tt_metal::Program program = tt_metal::CreateProgram();
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-    CoreCoord core = {0, 0};
-
-    uint32_t src0_cb_index = 0;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(
-            ctx.num_input_tiles * ctx.single_tile_size_bfp16b, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, ctx.single_tile_size_bfp16b);
-    tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
-
-    uint32_t src1_cb_index = 1;
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(
-            ctx.num_input_tiles * ctx.single_tile_size_bfp16b, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, ctx.single_tile_size_bfp16b);
-    tt_metal::CreateCircularBuffer(program_, core, cb_src1_config);
-
-    std::shared_ptr<distributed::MeshBuffer> src2_dram_buffer;
-    std::shared_ptr<distributed::MeshBuffer> dst1_dram_buffer;
-    if (cfg.with_bias) {  // with_bias only when M, N, or K > 1
-        distributed::DeviceLocalBufferConfig bias_buffer_config = {
-            .page_size = ctx.single_tile_size_bfp16b * ctx.N,
-            .buffer_type = tt_metal::BufferType::DRAM,
-            .bottom_up = false};
-        distributed::ReplicatedBufferConfig bias_replicated_buffer_config = {
-            .size = ctx.single_tile_size_bfp16b * ctx.N};
-        src2_dram_buffer =
-            distributed::MeshBuffer::create(bias_replicated_buffer_config, bias_buffer_config, mesh_device.get());
-
-        uint32_t src2_cb_index = 2;
-        tt_metal::CircularBufferConfig cb_src2_config =
-            tt_metal::CircularBufferConfig(
-                ctx.num_input_tiles * ctx.single_tile_size_bfp16b, {{src2_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(src2_cb_index, ctx.single_tile_size_bfp16b);
-        tt_metal::CreateCircularBuffer(program_, core, cb_src2_config);
-    } else if (cfg.test_init_short) {  // This will be dummy input in uint16_t
-        uint32_t in2_id = 2;
-        uint32_t out1_id = 17;
-
-        distributed::DeviceLocalBufferConfig dummy_buffer_config = {
-            .page_size = ctx.single_tile_size_bfp16b * ctx.N,
-            .buffer_type = tt_metal::BufferType::DRAM,
-            .bottom_up = false};
-        distributed::ReplicatedBufferConfig dummy_replicated_buffer_config = {
-            .size = ctx.single_tile_size_bfp16b * ctx.N};
-        // This will be srcB in uint16_t
-        src2_dram_buffer =
-            distributed::MeshBuffer::create(dummy_replicated_buffer_config, dummy_buffer_config, mesh_device.get());
-
-        // This will be dummy output in uint16_t
-        dst1_dram_buffer =
-            distributed::MeshBuffer::create(dummy_replicated_buffer_config, dummy_buffer_config, mesh_device.get());
-
-        tt_metal::CircularBufferConfig cb_src2_config =
-            tt_metal::CircularBufferConfig(
-                ctx.num_input_tiles * ctx.single_tile_size_bfp16b, {{in2_id, tt::DataFormat::UInt16}})
-                .set_page_size(in2_id, ctx.single_tile_size_bfp16b);
-        tt_metal::CreateCircularBuffer(program_, core, cb_src2_config);
-
-        tt_metal::CircularBufferConfig cb_dst1_config =
-            tt_metal::CircularBufferConfig(
-                ctx.num_input_tiles * ctx.single_tile_size_bfp16b, {{out1_id, tt::DataFormat::UInt16}})
-                .set_page_size(out1_id, ctx.single_tile_size_bfp16b);
-        tt_metal::CreateCircularBuffer(program_, core, cb_dst1_config);
-    }
-
-    uint32_t output_cb_index = 16;
-    vector<uint32_t> reader_l1_args;
-    if (ctx.M > 1 || ctx.N > 1 || ctx.K > 1) {
-        uint32_t intermediate_cb_index = 24;
-        std::map<uint8_t, tt::DataFormat> partials_and_out_data_format_spec = {
-            {output_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)},
-            {intermediate_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)}};
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(ctx.dram_buffer_size_out0, partials_and_out_data_format_spec)
-                .set_page_size(output_cb_index, ctx.single_tile_size_out0)
-                .set_page_size(intermediate_cb_index, ctx.single_tile_size_out0);
-        tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
-
-        reader_l1_args = {
-            ctx.src0_dram_buffer->address(),
-            0,
-            ctx.src1_dram_buffer->address(),
-            0,
-            (std::uint32_t)ctx.K,
-            (std::uint32_t)ctx.M,
-            (std::uint32_t)ctx.N,
-            (std::uint32_t)(ctx.M * ctx.single_tile_size_bfp16b),
-            (std::uint32_t)(ctx.N * ctx.single_tile_size_bfp16b),
-            cfg.with_bias};
-    } else {
-        uint32_t num_output_tiles = 2;
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * ctx.single_tile_size_out0,
-                {{output_cb_index, (cfg.fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)}})
-                .set_page_size(output_cb_index, ctx.single_tile_size_out0);
-        tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
-
-        reader_l1_args = {
-            ctx.src0_dram_buffer->address(),
-            0,
-            ctx.src1_dram_buffer->address(),
-            0,
-            1,
-            1,
-            1,
-            1 * ctx.single_tile_size_bfp16b,
-            1 * ctx.single_tile_size_bfp16b};
-    }
-
-    std::map<std::string, std::string> compute_defines;
-    compute_defines["WITH_DT"] = cfg.with_dt ? "1" : "0";
-    compute_defines["TEST_INIT_SHORT"] = cfg.test_init_short ? "1" : "0";
-    if (cfg.fp32_dest_acc_en) {
-        compute_defines["DST_ACCUM_MODE"] = "1";
-    }
-
-    auto mm_reader_kernel = tt_metal::CreateKernel(
-        program_,
-        cfg.reader_kernel,
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto unary_writer_kernel = tt_metal::CreateKernel(
-        program_,
-        "tt_metal/kernels/dataflow/writer_unary.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
-
-    tt_metal::CreateKernel(
-        program_,
-        cfg.compute_kernel,
-        core,
-        tt_metal::ComputeConfig{
-            .math_fidelity = cfg.math_fidelity,
-            .fp32_dest_acc_en = cfg.fp32_dest_acc_en,
-            .dst_full_sync_en = cfg.dst_full_sync_en,
-            .compile_args = cfg.compute_kernel_args,
-            .defines = compute_defines});
-
-    fixture->WriteBuffer(mesh_device, ctx.src0_dram_buffer, activations);
-    fixture->WriteBuffer(mesh_device, ctx.src1_dram_buffer, weights);
-
-    if (cfg.with_bias || cfg.test_init_short) {
-        vector<uint32_t> bias(ctx.N * 512, 0);
-        fixture->WriteBuffer(mesh_device, src2_dram_buffer, bias);
-
-        vector<uint32_t> bias_args = {
-            src2_dram_buffer->address(), 0, (std::uint32_t)ctx.N, (std::uint32_t)(ctx.N * ctx.single_tile_size_bfp16b)};
-
-        for (uint32_t arg : bias_args) {
-            reader_l1_args.push_back(arg);
-        }
-    }
-
-    tt_metal::SetRuntimeArgs(program_, mm_reader_kernel, core, reader_l1_args);
-
-    tt_metal::SetRuntimeArgs(
-        program_,
-        unary_writer_kernel,
-        core,
-        {ctx.dst_dram_buffer->address(), 0, ctx.num_tiles});  // this is M * N in the multi_tile case !!
-
-    fixture->RunProgram(mesh_device, workload);
-
-    if ((cfg.with_bias || cfg.test_init_short)) {
-        if (cfg.test_init_short) {
-            dst1_dram_buffer->deallocate();
-        }
-        src2_dram_buffer->deallocate();
-    }
-
-    verify_matmul_tile_output(fixture, mesh_device, cfg, std::move(tensor_vals), ctx);
-}
-
-// Builds and runs a matmul tile program, then verifies the result against a
-// CPU-computed golden. Dispatches to the Metal 2.0 (Quasar) or legacy (WH/BH)
-// implementation based on the target arch.
-void matmul_tile(
-    tt_metal::MeshDispatchFixture* fixture,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const MatmulTileConfig& cfg,
-    vector<uint32_t> activations,
-    vector<uint32_t> weights,
-    vector<bfloat16> tensor_vals) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        matmul_tile_quasar(fixture, mesh_device, cfg, activations, weights, std::move(tensor_vals));
-    } else {
-        matmul_tile_legacy(fixture, mesh_device, cfg, activations, weights, std::move(tensor_vals));
-    }
 }
 }  // namespace unit_tests_common::matmul::test_matmul_X_tile
 

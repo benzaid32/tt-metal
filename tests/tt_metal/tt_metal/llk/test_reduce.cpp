@@ -392,32 +392,20 @@ void validate_reduce_result(
     EXPECT_TRUE(pass);
 }
 
-static experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines build_reduce_defines(
-    const ReduceConfig& test_config) {
-    experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines reduce_defines;
-    reduce_defines.emplace_back("REDUCE_DIM", get_reduce_dim_define_string(test_config.reduce_dim));
-    switch (test_config.reduce_type) {
-        case ReduceType::SUM: reduce_defines.emplace_back("REDUCE_OP", "PoolType::SUM"); break;
-        case ReduceType::AVG: reduce_defines.emplace_back("REDUCE_OP", "PoolType::AVG"); break;
-        case ReduceType::MAX: reduce_defines.emplace_back("REDUCE_OP", "PoolType::MAX"); break;
-    }
-    reduce_defines.emplace_back("MATH_ONLY", test_config.math_only_reduce ? "1" : "0");
-    reduce_defines.emplace_back("DST_ACCUM_MODE", test_config.fp32_dest_acc_en ? "1" : "0");
-    return reduce_defines;
-}
-
-void run_single_core_reduce_program_quasar(
+void run_single_core_reduce_program(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ReduceConfig& test_config) {
-    const experimental::metal2_host_api::NodeCoord node{0, 0};
+    const bool is_quasar = MetalContext::instance().get_cluster().arch() == ARCH::QUASAR;
+
     auto& cq = mesh_device->mesh_command_queue();
+    distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+
+    CoreCoord core = {0, 0};
 
     const ReduceDims dims = compute_and_validate_reduce_dims(test_config);
 
     float scaler = get_scaler(test_config);
-    if (test_config.reduce_dim == ReduceDim::HW) {
-        scaler = std::sqrt(scaler);
-    }
 
     distributed::DeviceLocalBufferConfig src_local_config{
         .page_size = dims.single_tile_bytes, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
@@ -432,269 +420,6 @@ void run_single_core_reduce_program_quasar(
 
     constexpr uint32_t num_buffer_tiles = 32;
     constexpr uint32_t num_output_buffer_tiles = 32;
-    constexpr const char* SRC0_DFB = "src0_dfb";
-    constexpr const char* SRC1_DFB = "src1_dfb";
-    constexpr const char* DST_DFB = "dst_dfb";
-    constexpr const char* READER = "reader";
-    constexpr const char* WRITER = "writer";
-    constexpr const char* COMPUTE = "compute";
-
-    // Match pre-migration behavior: legacy DataflowBufferConfig set enable_implicit_sync=false on all 3 DFBs.
-    experimental::metal2_host_api::DataflowBufferSpec src0_dfb_spec{
-        .unique_id = SRC0_DFB,
-        .entry_size = dims.single_tile_bytes,
-        .num_entries = num_buffer_tiles,
-        .data_format_metadata = tt::DataFormat::Float16_b,
-        .tile_format_metadata = test_config.tile_shape,
-        .disable_implicit_sync = true,
-    };
-    experimental::metal2_host_api::DataflowBufferSpec src1_dfb_spec{
-        .unique_id = SRC1_DFB,
-        .entry_size = 2 * TILE_WIDTH * TILE_HEIGHT,
-        .num_entries = 2,
-        .data_format_metadata = tt::DataFormat::Float16_b,
-        .tile_format_metadata = tt_metal::Tile({32, 32}),
-        .disable_implicit_sync = true,
-    };
-    experimental::metal2_host_api::DataflowBufferSpec dst_dfb_spec{
-        .unique_id = DST_DFB,
-        .entry_size = dims.single_tile_bytes,
-        .num_entries = num_output_buffer_tiles,
-        .data_format_metadata = tt::DataFormat::Float16_b,
-        .tile_format_metadata = test_config.tile_shape,
-        .disable_implicit_sync = true,
-    };
-
-    // Build reader spec depending on reduce dim
-    std::string reader_kernel_path;
-    experimental::metal2_host_api::KernelSpec::CompileTimeArgBindings reader_cta_bindings;
-    experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines reader_defines;
-    size_t reader_num_runtime_varargs = 0;
-    if (test_config.reduce_dim == ReduceDim::H) {
-        reader_kernel_path = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_transpose_wh_interleaved.cpp";
-        bfloat16 bfloat_scaler_value = bfloat16(scaler);
-        uint32_t packed_scaler_value = pack_two_bfloat16_into_uint32({bfloat_scaler_value, bfloat_scaler_value});
-        reader_cta_bindings = {{"scaler", packed_scaler_value}};
-        reader_defines.emplace_back("REDUCE_SCALER", "1");
-        reader_num_runtime_varargs = 5;
-    } else {
-        reader_kernel_path = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank_reduce.cpp";
-        reader_num_runtime_varargs = 9;
-    }
-
-    experimental::metal2_host_api::KernelSpec reader_spec{
-        .unique_id = READER,
-        .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{reader_kernel_path},
-        .num_threads = 1,
-        .compiler_options = {.defines = reader_defines},
-        .dfb_bindings =
-            {{
-                 .dfb_spec_name = SRC0_DFB,
-                 .local_accessor_name = "out_data",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = SRC1_DFB,
-                 .local_accessor_name = "out_scaler",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             }},
-        .compile_time_arg_bindings = reader_cta_bindings,
-        .runtime_arguments_schema = {.num_runtime_varargs = reader_num_runtime_varargs},
-        .config_spec =
-            experimental::metal2_host_api::DataMovementConfiguration{
-                .gen2_data_movement_config =
-                    experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-    };
-
-    experimental::metal2_host_api::KernelSpec writer_spec{
-        .unique_id = WRITER,
-        .source =
-            experimental::metal2_host_api::KernelSpec::SourceFilePath{
-                "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp"},
-        .num_threads = 1,
-        .dfb_bindings = {{
-            .dfb_spec_name = DST_DFB,
-            .local_accessor_name = "in",
-            .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-            .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-        }},
-        .runtime_arguments_schema = {.num_runtime_varargs = 3},
-        .config_spec =
-            experimental::metal2_host_api::DataMovementConfiguration{
-                .gen2_data_movement_config =
-                    experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-    };
-
-    experimental::metal2_host_api::KernelSpec compute_spec{
-        .unique_id = COMPUTE,
-        .source =
-            experimental::metal2_host_api::KernelSpec::SourceFilePath{get_compute_kernel_name(test_config.reduce_dim)},
-        .num_threads = 1,
-        .compiler_options = {.defines = build_reduce_defines(test_config)},
-        .dfb_bindings =
-            {{
-                 .dfb_spec_name = SRC0_DFB,
-                 .local_accessor_name = "in_data",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = SRC1_DFB,
-                 .local_accessor_name = "in_scaler",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             },
-             {
-                 .dfb_spec_name = DST_DFB,
-                 .local_accessor_name = "out",
-                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-             }},
-        .compile_time_arg_bindings = {{"Ht", dims.Ht}, {"Wt", dims.Wt}, {"NC", dims.NC}},
-        .config_spec =
-            experimental::metal2_host_api::ComputeConfiguration{
-                .math_fidelity = test_config.math_fidelity,
-                .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
-                .dst_full_sync_en = test_config.dst_full_sync_en,
-            },
-    };
-
-    experimental::metal2_host_api::WorkUnitSpec wu{
-        .unique_id = "main",
-        .kernels = {READER, WRITER, COMPUTE},
-        .target_nodes = node,
-    };
-
-    experimental::metal2_host_api::ProgramSpec spec{
-        .program_id = "single_core_reduce",
-        .kernels = {reader_spec, writer_spec, compute_spec},
-        .dataflow_buffers = {src0_dfb_spec, src1_dfb_spec, dst_dfb_spec},
-        .work_units = {wu},
-    };
-
-    Program program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
-
-    // Reader RTAs depend on reduce_dim
-    std::vector<uint32_t> reader_rtas;
-    uint32_t writer_num_tiles;
-    if (test_config.reduce_dim == ReduceDim::H) {
-        reader_rtas = {src_dram_buffer->address(), dims.N, dims.Ht, dims.Wt, dims.Ht * dims.Wt};
-        writer_num_tiles = dims.num_tensor_tiles / dims.Ht;
-    } else {
-        reader_rtas = {
-            src_dram_buffer->address(),
-            0u,
-            0u,
-            dims.num_tensor_tiles,
-            dims.NC,
-            dims.Ht,
-            dims.Wt,
-            dims.Ht * dims.Wt,
-            *reinterpret_cast<uint32_t*>(&scaler)};
-        writer_num_tiles = test_config.reduce_dim == ReduceDim::W ? (dims.num_tensor_tiles / dims.Wt)
-                                                                  : (dims.num_tensor_tiles / (dims.Wt * dims.Ht));
-    }
-
-    experimental::metal2_host_api::ProgramRunParams params;
-    params.kernel_run_params = {
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = READER,
-            .runtime_varargs = {{node, reader_rtas}},
-        },
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = WRITER,
-            .runtime_varargs = {{node, {dst_dram_buffer->address(), 0u, writer_num_tiles}}},
-        },
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
-            .kernel_spec_name = COMPUTE,
-        },
-    };
-    experimental::metal2_host_api::SetProgramRunParameters(program, params);
-
-    vector<uint32_t> src_vec = create_random_vector_of_bfloat16(
-        dims.dram_buffer_size, test_config.data_gen_rand_max, test_config.data_gen_seed, test_config.data_gen_offset);
-    distributed::WriteShard(cq, src_dram_buffer, src_vec, zero_coord);
-
-    auto* dev = mesh_device->get_devices()[0];
-    tt_metal::detail::LaunchProgram(dev, program, /*wait_until_cores_done=*/true);
-
-    std::vector<uint32_t> result_vec;
-    distributed::ReadShard(cq, result_vec, dst_dram_buffer, zero_coord);
-
-    validate_reduce_result(result_vec, dims.num_golden_elements, test_config, src_vec, get_scaler(test_config));
-
-    log_info(
-        LogTest,
-        "TileDimH = {}, TileDimW = {}, MathFid = {}, ReduceType = {}, FP32DestAcc = {}, DstSyncFull = {}",
-        test_config.tile_shape.get_tile_shape()[0],
-        test_config.tile_shape.get_tile_shape()[1],
-        test_config.math_fidelity,
-        test_config.reduce_type,
-        test_config.fp32_dest_acc_en,
-        test_config.dst_full_sync_en);
-}
-
-void run_single_core_reduce_program_legacy(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ReduceConfig& test_config) {
-    auto& cq = mesh_device->mesh_command_queue();
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = tt_metal::CreateProgram();
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    CoreCoord core = {0, 0};
-
-    const ReduceDims dims = compute_and_validate_reduce_dims(test_config);
-
-    distributed::DeviceLocalBufferConfig src_local_config{
-        .page_size = dims.single_tile_bytes, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig src_buffer_config{.size = dims.dram_buffer_size};
-
-    distributed::DeviceLocalBufferConfig dst_local_config{
-        .page_size = dims.single_tile_bytes, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
-    distributed::ReplicatedBufferConfig dst_buffer_config{.size = dims.output_size_bytes};
-
-    std::shared_ptr<distributed::MeshBuffer> src_dram_buffer =
-        distributed::MeshBuffer::create(src_buffer_config, src_local_config, mesh_device.get());
-    std::shared_ptr<distributed::MeshBuffer> dst_dram_buffer =
-        distributed::MeshBuffer::create(dst_buffer_config, dst_local_config, mesh_device.get());
-
-    uint32_t num_buffer_tiles = 32;
-    uint32_t num_output_buffer_tiles = 32;
-
-    {
-        uint32_t src0_cb_index = 0;
-        tt_metal::CircularBufferConfig cb_src0_config =
-            tt_metal::CircularBufferConfig(
-                num_buffer_tiles * dims.single_tile_bytes, {{src0_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(src0_cb_index, dims.single_tile_bytes)
-                .set_tile_dims(src0_cb_index, test_config.tile_shape);
-        tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
-
-        uint32_t ouput_cb_index = tt::CBIndex::c_16;
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(
-                num_output_buffer_tiles * dims.single_tile_bytes, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(ouput_cb_index, dims.single_tile_bytes)
-                .set_tile_dims(ouput_cb_index, test_config.tile_shape);
-        tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
-
-        tt_metal::CircularBufferConfig cb_temp_reduce_tile_config =
-            tt_metal::CircularBufferConfig(
-                2 * (2 * TILE_WIDTH * TILE_HEIGHT), {{CBIndex::c_2, tt::DataFormat::Float16_b}})
-                .set_page_size(CBIndex::c_2, dims.single_tile_bytes)
-                .set_tile_dims(CBIndex::c_2, tt_metal::Tile({32, 32}));
-        tt_metal::CreateCircularBuffer(program_, core, cb_temp_reduce_tile_config);
-    }
-
-    const uint32_t dst_buffer_id = static_cast<uint32_t>(tt::CBIndex::c_16);
-
-    add_reader_writer_kernels(
-        workload, device_range, core, test_config, src_dram_buffer, dst_dram_buffer, dst_buffer_id);
 
     vector<uint32_t> compute_kernel_args = {
         uint(dims.Ht),
@@ -705,47 +430,275 @@ void run_single_core_reduce_program_legacy(
     std::map<std::string, std::string> reduce_defines = {
         {"REDUCE_DIM", get_reduce_dim_define_string(test_config.reduce_dim)}};
     switch (test_config.reduce_type) {
-        case ReduceType::SUM: {
-            reduce_defines["REDUCE_OP"] = "PoolType::SUM";
-            break;
-        }
-        case ReduceType::AVG: {
-            reduce_defines["REDUCE_OP"] = "PoolType::AVG";
-            break;
-        }
-        case ReduceType::MAX: {
-            reduce_defines["REDUCE_OP"] = "PoolType::MAX";
-            break;
-        }
+        case ReduceType::SUM: reduce_defines["REDUCE_OP"] = "PoolType::SUM"; break;
+        case ReduceType::AVG: reduce_defines["REDUCE_OP"] = "PoolType::AVG"; break;
+        case ReduceType::MAX: reduce_defines["REDUCE_OP"] = "PoolType::MAX"; break;
     }
     reduce_defines["MATH_ONLY"] = test_config.math_only_reduce ? "1" : "0";
     reduce_defines["DST_ACCUM_MODE"] = test_config.fp32_dest_acc_en ? "1" : "0";
 
     std::string compute_kernel_name = get_compute_kernel_name(test_config.reduce_dim);
 
-    tt_metal::CreateKernel(
-        program_,
-        compute_kernel_name,
-        core,
-        tt_metal::ComputeConfig{
-            .math_fidelity = test_config.math_fidelity,
-            .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
-            .dst_full_sync_en = test_config.dst_full_sync_en,
-            .compile_args = compute_kernel_args,
-            .defines = reduce_defines});
-
     vector<uint32_t> src_vec = create_random_vector_of_bfloat16(
         dims.dram_buffer_size, test_config.data_gen_rand_max, test_config.data_gen_seed, test_config.data_gen_offset);
 
-    distributed::WriteShard(cq, src_dram_buffer, src_vec, zero_coord);
+    Program program;
+    if (is_quasar) {
+        const experimental::metal2_host_api::NodeCoord node{
+            static_cast<uint32_t>(core.x), static_cast<uint32_t>(core.y)};
 
-    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
-    distributed::Finish(cq);
+        // The reader_unary_8bank_reduce.cpp Quasar path expects scaler pre-sqrt'd for HW.
+        float quasar_scaler = scaler;
+        if (test_config.reduce_dim == ReduceDim::HW) {
+            quasar_scaler = std::sqrt(quasar_scaler);
+        }
+
+        constexpr const char* SRC0_DFB = "src0_dfb";
+        constexpr const char* SRC1_DFB = "src1_dfb";
+        constexpr const char* DST_DFB = "dst_dfb";
+        constexpr const char* READER = "reader";
+        constexpr const char* WRITER = "writer";
+        constexpr const char* COMPUTE = "compute";
+
+        // Match pre-migration behavior: legacy DataflowBufferConfig set enable_implicit_sync=false on all 3 DFBs.
+        experimental::metal2_host_api::DataflowBufferSpec src0_dfb_spec{
+            .unique_id = SRC0_DFB,
+            .entry_size = dims.single_tile_bytes,
+            .num_entries = num_buffer_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+            .tile_format_metadata = test_config.tile_shape,
+            .disable_implicit_sync = true,
+        };
+        experimental::metal2_host_api::DataflowBufferSpec src1_dfb_spec{
+            .unique_id = SRC1_DFB,
+            .entry_size = 2 * TILE_WIDTH * TILE_HEIGHT,
+            .num_entries = 2,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+            .tile_format_metadata = tt_metal::Tile({32, 32}),
+            .disable_implicit_sync = true,
+        };
+        experimental::metal2_host_api::DataflowBufferSpec dst_dfb_spec{
+            .unique_id = DST_DFB,
+            .entry_size = dims.single_tile_bytes,
+            .num_entries = num_output_buffer_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+            .tile_format_metadata = test_config.tile_shape,
+            .disable_implicit_sync = true,
+        };
+
+        // Build reader spec depending on reduce dim.
+        std::string reader_kernel_path;
+        experimental::metal2_host_api::KernelSpec::CompileTimeArgBindings reader_cta_bindings;
+        experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines reader_defines;
+        size_t reader_num_runtime_varargs = 0;
+        if (test_config.reduce_dim == ReduceDim::H) {
+            reader_kernel_path =
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_transpose_wh_interleaved.cpp";
+            bfloat16 bfloat_scaler_value = bfloat16(quasar_scaler);
+            uint32_t packed_scaler_value = pack_two_bfloat16_into_uint32({bfloat_scaler_value, bfloat_scaler_value});
+            reader_cta_bindings = {{"scaler", packed_scaler_value}};
+            reader_defines.emplace_back("REDUCE_SCALER", "1");
+            reader_num_runtime_varargs = 5;
+        } else {
+            reader_kernel_path = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_unary_8bank_reduce.cpp";
+            reader_num_runtime_varargs = 9;
+        }
+
+        experimental::metal2_host_api::KernelSpec reader_spec{
+            .unique_id = READER,
+            .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{reader_kernel_path},
+            .num_threads = 1,
+            .compiler_options = {.defines = reader_defines},
+            .dfb_bindings =
+                {{
+                     .dfb_spec_name = SRC0_DFB,
+                     .local_accessor_name = "out_data",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = SRC1_DFB,
+                     .local_accessor_name = "out_scaler",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 }},
+            .compile_time_arg_bindings = reader_cta_bindings,
+            .runtime_arguments_schema = {.num_runtime_varargs = reader_num_runtime_varargs},
+            .config_spec =
+                experimental::metal2_host_api::DataMovementConfiguration{
+                    .gen2_data_movement_config =
+                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+        };
+
+        experimental::metal2_host_api::KernelSpec writer_spec{
+            .unique_id = WRITER,
+            .source =
+                experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                    "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp"},
+            .num_threads = 1,
+            .dfb_bindings = {{
+                .dfb_spec_name = DST_DFB,
+                .local_accessor_name = "in",
+                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+            }},
+            .runtime_arguments_schema = {.num_runtime_varargs = 3},
+            .config_spec =
+                experimental::metal2_host_api::DataMovementConfiguration{
+                    .gen2_data_movement_config =
+                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+        };
+
+        experimental::metal2_host_api::KernelSpec::CompilerOptions::Defines compute_define_list;
+        for (const auto& [k, v] : reduce_defines) {
+            compute_define_list.emplace_back(k, v);
+        }
+
+        experimental::metal2_host_api::KernelSpec compute_spec{
+            .unique_id = COMPUTE,
+            .source = experimental::metal2_host_api::KernelSpec::SourceFilePath{compute_kernel_name},
+            .num_threads = 1,
+            .compiler_options = {.defines = std::move(compute_define_list)},
+            .dfb_bindings =
+                {{
+                     .dfb_spec_name = SRC0_DFB,
+                     .local_accessor_name = "in_data",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = SRC1_DFB,
+                     .local_accessor_name = "in_scaler",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 },
+                 {
+                     .dfb_spec_name = DST_DFB,
+                     .local_accessor_name = "out",
+                     .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                     .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                 }},
+            .compile_time_arg_bindings = {{"Ht", dims.Ht}, {"Wt", dims.Wt}, {"NC", dims.NC}},
+            .config_spec =
+                experimental::metal2_host_api::ComputeConfiguration{
+                    .math_fidelity = test_config.math_fidelity,
+                    .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
+                    .dst_full_sync_en = test_config.dst_full_sync_en,
+                },
+        };
+
+        experimental::metal2_host_api::WorkUnitSpec wu{
+            .unique_id = "main",
+            .kernels = {READER, WRITER, COMPUTE},
+            .target_nodes = node,
+        };
+
+        experimental::metal2_host_api::ProgramSpec spec{
+            .program_id = "single_core_reduce",
+            .kernels = {reader_spec, writer_spec, compute_spec},
+            .dataflow_buffers = {src0_dfb_spec, src1_dfb_spec, dst_dfb_spec},
+            .work_units = {wu},
+        };
+
+        program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
+
+        // Reader RTAs depend on reduce_dim
+        std::vector<uint32_t> reader_rtas;
+        uint32_t writer_num_tiles;
+        if (test_config.reduce_dim == ReduceDim::H) {
+            reader_rtas = {src_dram_buffer->address(), dims.N, dims.Ht, dims.Wt, dims.Ht * dims.Wt};
+            writer_num_tiles = dims.num_tensor_tiles / dims.Ht;
+        } else {
+            reader_rtas = {
+                src_dram_buffer->address(),
+                0u,
+                0u,
+                dims.num_tensor_tiles,
+                dims.NC,
+                dims.Ht,
+                dims.Wt,
+                dims.Ht * dims.Wt,
+                *reinterpret_cast<uint32_t*>(&quasar_scaler)};
+            writer_num_tiles = test_config.reduce_dim == ReduceDim::W ? (dims.num_tensor_tiles / dims.Wt)
+                                                                      : (dims.num_tensor_tiles / (dims.Wt * dims.Ht));
+        }
+
+        experimental::metal2_host_api::ProgramRunParams params;
+        params.kernel_run_params = {
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = READER,
+                .runtime_varargs = {{node, reader_rtas}},
+            },
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = WRITER,
+                .runtime_varargs = {{node, {dst_dram_buffer->address(), 0u, writer_num_tiles}}},
+            },
+            experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+                .kernel_spec_name = COMPUTE,
+            },
+        };
+        experimental::metal2_host_api::SetProgramRunParameters(program, params);
+
+        distributed::WriteShard(cq, src_dram_buffer, src_vec, zero_coord);
+
+        auto* dev = mesh_device->get_devices()[0];
+        tt_metal::detail::LaunchProgram(dev, program, /*wait_until_cores_done=*/true);
+    } else {
+        program = tt_metal::CreateProgram();
+        workload.add_program(device_range, std::move(program));
+        auto& program_ = workload.get_programs().at(device_range);
+
+        {
+            uint32_t src0_cb_index = 0;
+            tt_metal::CircularBufferConfig cb_src0_config =
+                tt_metal::CircularBufferConfig(
+                    num_buffer_tiles * dims.single_tile_bytes, {{src0_cb_index, tt::DataFormat::Float16_b}})
+                    .set_page_size(src0_cb_index, dims.single_tile_bytes)
+                    .set_tile_dims(src0_cb_index, test_config.tile_shape);
+            tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
+
+            uint32_t ouput_cb_index = tt::CBIndex::c_16;
+            tt_metal::CircularBufferConfig cb_output_config =
+                tt_metal::CircularBufferConfig(
+                    num_output_buffer_tiles * dims.single_tile_bytes, {{ouput_cb_index, tt::DataFormat::Float16_b}})
+                    .set_page_size(ouput_cb_index, dims.single_tile_bytes)
+                    .set_tile_dims(ouput_cb_index, test_config.tile_shape);
+            tt_metal::CreateCircularBuffer(program_, core, cb_output_config);
+
+            tt_metal::CircularBufferConfig cb_temp_reduce_tile_config =
+                tt_metal::CircularBufferConfig(
+                    2 * (2 * TILE_WIDTH * TILE_HEIGHT), {{CBIndex::c_2, tt::DataFormat::Float16_b}})
+                    .set_page_size(CBIndex::c_2, dims.single_tile_bytes)
+                    .set_tile_dims(CBIndex::c_2, tt_metal::Tile({32, 32}));
+            tt_metal::CreateCircularBuffer(program_, core, cb_temp_reduce_tile_config);
+        }
+
+        const uint32_t dst_buffer_id = static_cast<uint32_t>(tt::CBIndex::c_16);
+
+        add_reader_writer_kernels(
+            workload, device_range, core, test_config, src_dram_buffer, dst_dram_buffer, dst_buffer_id);
+
+        tt_metal::CreateKernel(
+            program_,
+            compute_kernel_name,
+            core,
+            tt_metal::ComputeConfig{
+                .math_fidelity = test_config.math_fidelity,
+                .fp32_dest_acc_en = test_config.fp32_dest_acc_en,
+                .dst_full_sync_en = test_config.dst_full_sync_en,
+                .compile_args = compute_kernel_args,
+                .defines = reduce_defines});
+
+        distributed::WriteShard(cq, src_dram_buffer, src_vec, zero_coord);
+
+        distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+        distributed::Finish(cq);
+    }
 
     std::vector<uint32_t> result_vec;
     distributed::ReadShard(cq, result_vec, dst_dram_buffer, zero_coord);
 
-    validate_reduce_result(result_vec, dims.num_golden_elements, test_config, src_vec, get_scaler(test_config));
+    validate_reduce_result(result_vec, dims.num_golden_elements, test_config, src_vec, scaler);
 
     log_info(
         LogTest,
@@ -756,15 +709,6 @@ void run_single_core_reduce_program_legacy(
         test_config.reduce_type,
         test_config.fp32_dest_acc_en,
         test_config.dst_full_sync_en);
-}
-
-void run_single_core_reduce_program(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const ReduceConfig& test_config) {
-    if (MetalContext::instance().get_cluster().arch() == ARCH::QUASAR) {
-        run_single_core_reduce_program_quasar(mesh_device, test_config);
-    } else {
-        run_single_core_reduce_program_legacy(mesh_device, test_config);
-    }
 }
 
 }  // namespace unit_tests::compute::reduce

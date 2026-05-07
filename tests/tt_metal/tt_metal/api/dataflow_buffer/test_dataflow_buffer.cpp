@@ -86,353 +86,7 @@ void execute_program_and_verify(
     }
 }
 
-// Shared state for both Quasar and legacy single-DFB programs: DRAM buffers,
-// per-core chunk-offset map, the input vector, and a snapshot of the
-// DataflowBufferConfig fields needed to build the program / pre-fill / verify.
-// The snapshot makes the per-arch builders independent of the legacy
-// experimental::dfb::DataflowBufferConfig type.
-struct SingleDfbContext {
-    std::shared_ptr<distributed::MeshBuffer> in_buffer;
-    std::shared_ptr<distributed::MeshBuffer> out_buffer;
-    // Map iteration order matches per-core chunk indexing (core_idx).
-    std::map<CoreCoord, uint32_t> core_to_chunk_offset;
-    std::vector<uint32_t> input;
-
-    // Snapshot of dfb_config fields.
-    uint32_t entry_size = 0;
-    uint32_t num_entries = 0;
-    uint32_t num_producers = 0;
-    uint32_t num_consumers = 0;
-    bool enable_implicit_sync = false;
-    tt::DataFormat data_format = tt::DataFormat::Float16_b;
-
-    // Derived.
-    uint32_t entries_per_core = 0;
-    uint32_t num_entries_per_producer = 0;
-    uint32_t num_entries_per_consumer = 0;
-    uint32_t words_per_core = 0;
-    bool is_all = false;
-};
-
-static SingleDfbContext make_single_dfb_context(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
-    const experimental::dfb::DataflowBufferConfig& dfb_config,
-    const CoreRangeSet& core_range_set,
-    std::optional<uint32_t> num_entries_in_buffer) {
-    SingleDfbContext ctx;
-
-    ctx.entry_size = dfb_config.entry_size;
-    ctx.num_entries = dfb_config.num_entries;
-    ctx.num_producers = dfb_config.num_producers;
-    ctx.num_consumers = dfb_config.num_consumers;
-    ctx.enable_implicit_sync = dfb_config.enable_implicit_sync;
-    ctx.data_format = dfb_config.data_format;
-
-    const uint32_t num_cores = core_range_set.num_cores();
-    ctx.entries_per_core = num_entries_in_buffer.has_value() ? num_entries_in_buffer.value() : ctx.num_entries;
-    // page_size = entry_size makes every entry independently addressable by page_id.
-    const uint32_t total_buffer_size = num_cores * ctx.entries_per_core * ctx.entry_size;
-    distributed::DeviceLocalBufferConfig local_buffer_config{
-        .page_size = ctx.entry_size, .buffer_type = BufferType::DRAM};
-    distributed::ReplicatedBufferConfig buffer_config{.size = total_buffer_size};
-    ctx.in_buffer = distributed::MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
-    ctx.out_buffer = distributed::MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
-
-    log_info(tt::LogTest, "In Buffer:  [address: {} B, size: {} B]", ctx.in_buffer->address(), ctx.in_buffer->size());
-    log_info(tt::LogTest, "Out Buffer: [address: {} B, size: {} B]", ctx.out_buffer->address(), ctx.out_buffer->size());
-
-    ctx.is_all = (dfb_config.cap == dfb::AccessPattern::ALL);
-    ctx.num_entries_per_producer = ctx.entries_per_core / ctx.num_producers;
-    ctx.num_entries_per_consumer = ctx.is_all ? ctx.entries_per_core : ctx.entries_per_core / ctx.num_consumers;
-    ctx.words_per_core = ctx.entries_per_core * ctx.entry_size / sizeof(uint32_t);
-
-    uint32_t core_idx = 0;
-    for (const CoreRange& cr : core_range_set.ranges()) {
-        for (auto y = cr.start_coord.y; y <= cr.end_coord.y; y++) {
-            for (auto x = cr.start_coord.x; x <= cr.end_coord.x; x++) {
-                ctx.core_to_chunk_offset[CoreCoord(x, y)] = core_idx++ * ctx.entries_per_core;
-            }
-        }
-    }
-
-    ctx.input = tt::test_utils::generate_uniform_random_vector<uint32_t>(0, 100, total_buffer_size / sizeof(uint32_t));
-
-    return ctx;
-}
-
-// Tensix → DM: pre-fill each core's DFB L1 with its input chunk so the Tensix
-// producer kernel can read from L1 while the DM consumer drains to DRAM.
-// Single-DFB tests place the DFB at the L1 base allocator address.
-static void prefill_tensix_producer_l1(IDevice* device, const SingleDfbContext& ctx) {
-    const uint32_t dfb_l1_addr = static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
-    for (const auto& [core, co] : ctx.core_to_chunk_offset) {
-        std::vector<uint32_t> slice(
-            ctx.input.begin() + co * ctx.entry_size / sizeof(uint32_t),
-            ctx.input.begin() + co * ctx.entry_size / sizeof(uint32_t) + ctx.words_per_core);
-        detail::WriteToDeviceL1(device, core, dfb_l1_addr, slice);
-    }
-}
-
-// DM → Tensix: verify each core's DFB L1 against its expected input chunk.
-static void verify_tensix_consumer_l1(IDevice* device, const SingleDfbContext& ctx) {
-    const uint32_t dfb_l1_addr = static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
-    const uint32_t total_size = ctx.num_entries * ctx.entry_size;
-    for (const auto& [core, co] : ctx.core_to_chunk_offset) {
-        std::vector<uint32_t> l1_data;
-        detail::ReadFromDeviceL1(device, core, dfb_l1_addr, total_size, l1_data);
-        std::vector<uint32_t> expected(
-            ctx.input.begin() + co * ctx.entry_size / sizeof(uint32_t),
-            ctx.input.begin() + co * ctx.entry_size / sizeof(uint32_t) + ctx.words_per_core);
-        if (expected != l1_data) {
-            std::cout << "expected: ";
-            for (const auto& e : expected) {
-                std::cout << e << " ";
-            }
-            std::cout << std::endl;
-            std::cout << "l1_data: ";
-            for (const auto& l : l1_data) {
-                std::cout << l << " ";
-            }
-            std::cout << std::endl;
-        }
-        EXPECT_EQ(expected, l1_data) << "DFB L1 mismatch on core (" << core.x << "," << core.y << ")";
-    }
-}
-
-static Program build_single_dfb_program_quasar(
-    distributed::MeshDevice& mesh_device,
-    DFBPorCType producer_type,
-    DFBPorCType consumer_type,
-    const CoreRangeSet& core_range_set,
-    const SingleDfbContext& ctx) {
-    constexpr const char* DFB_NAME = "dfb";
-    constexpr const char* PRODUCER = "producer";
-    constexpr const char* CONSUMER = "consumer";
-
-    const auto consumer_pattern = ctx.is_all ? experimental::metal2_host_api::DFBAccessPattern::ALL
-                                             : experimental::metal2_host_api::DFBAccessPattern::STRIDED;
-
-    // enable_implicit_sync: true  -> default disable_implicit_sync = false (implicit sync ON)
-    //                              + program-level _unsafe_disable_dm0_dm1_reservation_for_bob = true
-    // enable_implicit_sync: false -> disable_implicit_sync = true
-    experimental::metal2_host_api::DataflowBufferSpec dfb_spec{
-        .unique_id = DFB_NAME,
-        .entry_size = ctx.entry_size,
-        .num_entries = ctx.num_entries,
-        .data_format_metadata = ctx.data_format,
-        .disable_implicit_sync = !ctx.enable_implicit_sync,
-    };
-
-    experimental::metal2_host_api::KernelSpec producer_spec;
-    if (producer_type == DFBPorCType::DM) {
-        producer_spec = experimental::metal2_host_api::KernelSpec{
-            .unique_id = PRODUCER,
-            .source =
-                experimental::metal2_host_api::KernelSpec::SourceFilePath{
-                    "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp"},
-            .num_threads = static_cast<uint8_t>(ctx.num_producers),
-            .dfb_bindings = {{
-                .dfb_spec_name = DFB_NAME,
-                .local_accessor_name = "out",
-                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-            }},
-            .compile_time_arg_bindings =
-                {
-                    {"num_entries_per_producer", ctx.num_entries_per_producer},
-                    {"implicit_sync", static_cast<uint32_t>(ctx.enable_implicit_sync ? 1u : 0u)},
-                    {"consume_all", static_cast<uint32_t>(ctx.is_all ? 1u : 0u)},
-                    {"num_producers", ctx.num_producers},
-                },
-            // Per-node varargs: [src_addr, chunk_offset]
-            .runtime_arguments_schema = {.num_runtime_varargs = 2},
-            .config_spec =
-                experimental::metal2_host_api::DataMovementConfiguration{
-                    .gen2_data_movement_config =
-                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-        };
-    } else {
-        producer_spec = experimental::metal2_host_api::KernelSpec{
-            .unique_id = PRODUCER,
-            .source =
-                experimental::metal2_host_api::KernelSpec::SourceFilePath{
-                    "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_producer.cpp"},
-            .num_threads = static_cast<uint8_t>(ctx.num_producers),
-            .dfb_bindings = {{
-                .dfb_spec_name = DFB_NAME,
-                .local_accessor_name = "out",
-                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
-                .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
-            }},
-            .compile_time_arg_bindings = {{"num_entries_per_producer", ctx.num_entries_per_producer}},
-            .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
-        };
-    }
-
-    experimental::metal2_host_api::KernelSpec consumer_spec;
-    if (consumer_type == DFBPorCType::DM) {
-        consumer_spec = experimental::metal2_host_api::KernelSpec{
-            .unique_id = CONSUMER,
-            .source =
-                experimental::metal2_host_api::KernelSpec::SourceFilePath{
-                    "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer.cpp"},
-            .num_threads = static_cast<uint8_t>(ctx.num_consumers),
-            .dfb_bindings = {{
-                .dfb_spec_name = DFB_NAME,
-                .local_accessor_name = "in",
-                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                .access_pattern = consumer_pattern,
-            }},
-            .compile_time_arg_bindings =
-                {
-                    {"num_entries_per_consumer", ctx.num_entries_per_consumer},
-                    {"blocked_consumer", static_cast<uint32_t>(ctx.is_all ? 1u : 0u)},
-                    {"implicit_sync", static_cast<uint32_t>(ctx.enable_implicit_sync ? 1u : 0u)},
-                    {"num_consumers", ctx.num_consumers},
-                },
-            // Per-node varargs: [dst_addr, chunk_offset]
-            .runtime_arguments_schema = {.num_runtime_varargs = 2},
-            .config_spec =
-                experimental::metal2_host_api::DataMovementConfiguration{
-                    .gen2_data_movement_config =
-                        experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
-        };
-    } else {
-        consumer_spec = experimental::metal2_host_api::KernelSpec{
-            .unique_id = CONSUMER,
-            .source =
-                experimental::metal2_host_api::KernelSpec::SourceFilePath{
-                    "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_consumer.cpp"},
-            .num_threads = static_cast<uint8_t>(ctx.num_consumers),
-            .dfb_bindings = {{
-                .dfb_spec_name = DFB_NAME,
-                .local_accessor_name = "in",
-                .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
-                .access_pattern = consumer_pattern,
-            }},
-            .compile_time_arg_bindings = {{"num_entries_per_consumer", ctx.num_entries_per_consumer}},
-            .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
-        };
-    }
-
-    experimental::metal2_host_api::WorkUnitSpec wu{
-        .unique_id = "main",
-        .kernels = {PRODUCER, CONSUMER},
-        .target_nodes = core_range_set,
-    };
-
-    experimental::metal2_host_api::ProgramSpec spec{
-        .program_id = "single_dfb",
-        .kernels = {producer_spec, consumer_spec},
-        .dataflow_buffers = {dfb_spec},
-        .work_units = {wu},
-        // Implicit-sync DFBs need DM0/DM1 setup; lift the reservation only when needed.
-        ._unsafe_disable_dm0_dm1_reservation_for_bob = ctx.enable_implicit_sync,
-    };
-
-    Program program = experimental::metal2_host_api::MakeProgramFromSpec(mesh_device, spec);
-
-    // Per-node runtime varargs: [addr, chunk_offset] for each DM kernel.
-    using NodeVarargs = experimental::metal2_host_api::ProgramRunParams::KernelRunParams::NodeVarargs;
-    auto build_dm_varargs = [&](uint32_t addr) {
-        std::vector<NodeVarargs> result;
-        result.reserve(ctx.core_to_chunk_offset.size());
-        for (const auto& [core, chunk_offset] : ctx.core_to_chunk_offset) {
-            result.push_back(
-                NodeVarargs{experimental::metal2_host_api::NodeCoord{core.x, core.y}, {addr, chunk_offset}});
-        }
-        return result;
-    };
-
-    experimental::metal2_host_api::ProgramRunParams run_params;
-    {
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams producer_params{.kernel_spec_name = PRODUCER};
-        if (producer_type == DFBPorCType::DM) {
-            producer_params.runtime_varargs = build_dm_varargs(static_cast<uint32_t>(ctx.in_buffer->address()));
-        }
-        experimental::metal2_host_api::ProgramRunParams::KernelRunParams consumer_params{.kernel_spec_name = CONSUMER};
-        if (consumer_type == DFBPorCType::DM) {
-            consumer_params.runtime_varargs = build_dm_varargs(static_cast<uint32_t>(ctx.out_buffer->address()));
-        }
-        run_params.kernel_run_params = {producer_params, consumer_params};
-    }
-    experimental::metal2_host_api::SetProgramRunParameters(program, run_params);
-
-    return program;
-}
-
-// Build a WH/BH (legacy) single-DFB program with runtime args set.
-static Program build_single_dfb_program_legacy(
-    const experimental::dfb::DataflowBufferConfig& dfb_config,
-    DFBPorCType producer_type,
-    DFBPorCType consumer_type,
-    const CoreRangeSet& core_range_set,
-    const SingleDfbContext& ctx) {
-    Program program = CreateProgram();
-
-    std::vector<uint32_t> producer_cta = {
-        (uint32_t)ctx.in_buffer->address(),
-        ctx.num_entries_per_producer,
-        (uint32_t)dfb_config.enable_implicit_sync,
-        (uint32_t)ctx.is_all};
-    tt::tt_metal::TensorAccessorArgs(ctx.in_buffer).append_to(producer_cta);
-
-    KernelHandle producer_kernel;
-    if (producer_type == DFBPorCType::DM) {
-        producer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp",
-            core_range_set,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .compile_args = producer_cta});
-    } else {
-        producer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_producer.cpp",
-            core_range_set,
-            ComputeConfig{.compile_args = producer_cta});
-    }
-
-    std::vector<uint32_t> consumer_cta = {
-        (uint32_t)ctx.out_buffer->address(),
-        ctx.num_entries_per_consumer,
-        (uint32_t)ctx.is_all,
-        (uint32_t)dfb_config.enable_implicit_sync};
-    tt::tt_metal::TensorAccessorArgs(ctx.out_buffer).append_to(consumer_cta);
-
-    KernelHandle consumer_kernel;
-    if (consumer_type == DFBPorCType::DM) {
-        consumer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer.cpp",
-            core_range_set,
-            DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .compile_args = consumer_cta});
-    } else {
-        consumer_kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_consumer.cpp",
-            core_range_set,
-            ComputeConfig{.compile_args = consumer_cta});
-    }
-
-    auto logical_dfb_id = experimental::dfb::CreateDataflowBuffer(program, core_range_set, dfb_config);
-    experimental::dfb::BindDataflowBufferToProducerConsumerKernels(
-        program, logical_dfb_id, producer_kernel, consumer_kernel);
-
-    auto dfb = program.impl().get_dataflow_buffer(logical_dfb_id);
-    const uint32_t producer_mask = dfb->config.producer_risc_mask;
-    const uint32_t consumer_mask = dfb->config.consumer_risc_mask;
-
-    for (const auto& [core, chunk_offset] : ctx.core_to_chunk_offset) {
-        SetRuntimeArgs(program, producer_kernel, core, {producer_mask, chunk_offset});
-        SetRuntimeArgs(program, consumer_kernel, core, {consumer_mask, (uint32_t)logical_dfb_id, chunk_offset});
-    }
-
-    return program;
-}
-
 // Runs a single DFB program on one or more cores and verifies output == input.
-// Dispatches to the Metal 2.0 (Quasar) or legacy (WH/BH) implementation based
-// on the target arch.
 //
 // When core_range_set contains N > 1 cores the global DRAM buffers are sized
 // N x entries_per_core x entry_size and each core receives a unique
@@ -465,32 +119,310 @@ void run_single_dfb_program(
         dfb_config.enable_implicit_sync = false;
     }
 
-    SingleDfbContext ctx = make_single_dfb_context(mesh_device, dfb_config, core_range_set, num_entries_in_buffer);
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
 
-    Program program =
-        is_quasar ? build_single_dfb_program_quasar(*mesh_device, producer_type, consumer_type, core_range_set, ctx)
-                  : build_single_dfb_program_legacy(dfb_config, producer_type, consumer_type, core_range_set, ctx);
+    const uint32_t num_cores = core_range_set.num_cores();
+    const uint32_t entries_per_core =
+        num_entries_in_buffer.has_value() ? num_entries_in_buffer.value() : dfb_config.num_entries;
+    const uint32_t entry_size = dfb_config.entry_size;
+    // page_size = entry_size makes every entry independently addressable by page_id.
+    const uint32_t total_buffer_size = num_cores * entries_per_core * entry_size;
+    distributed::DeviceLocalBufferConfig local_buffer_config{.page_size = entry_size, .buffer_type = BufferType::DRAM};
+    distributed::ReplicatedBufferConfig buffer_config{.size = total_buffer_size};
+    auto in_buffer = distributed::MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
+    auto out_buffer = distributed::MeshBuffer::create(buffer_config, local_buffer_config, mesh_device.get());
+
+    log_info(tt::LogTest, "In Buffer:  [address: {} B, size: {} B]", in_buffer->address(), in_buffer->size());
+    log_info(tt::LogTest, "Out Buffer: [address: {} B, size: {} B]", out_buffer->address(), out_buffer->size());
+
+    const bool is_all = (dfb_config.cap == dfb::AccessPattern::ALL);
+    const uint32_t num_entries_per_producer = entries_per_core / dfb_config.num_producers;
+    const uint32_t num_entries_per_consumer = is_all ? entries_per_core : entries_per_core / dfb_config.num_consumers;
+
+    // Build a per-core chunk-offset map (used for runtime args on both arches and
+    // the L1 pre-fill / verify paths).
+    std::map<CoreCoord, uint32_t> core_to_chunk_offset;
+    {
+        uint32_t core_idx = 0;
+        for (const CoreRange& cr : core_range_set.ranges()) {
+            for (auto y = cr.start_coord.y; y <= cr.end_coord.y; y++) {
+                for (auto x = cr.start_coord.x; x <= cr.end_coord.x; x++) {
+                    core_to_chunk_offset[CoreCoord(x, y)] = core_idx++ * entries_per_core;
+                }
+            }
+        }
+    }
+
+    Program program;
+    if (is_quasar) {
+        constexpr const char* DFB_NAME = "dfb";
+        constexpr const char* PRODUCER = "producer";
+        constexpr const char* CONSUMER = "consumer";
+
+        const auto consumer_pattern = is_all ? experimental::metal2_host_api::DFBAccessPattern::ALL
+                                             : experimental::metal2_host_api::DFBAccessPattern::STRIDED;
+
+        // enable_implicit_sync: true  -> default disable_implicit_sync = false (implicit sync ON)
+        //                              + program-level _unsafe_disable_dm0_dm1_reservation_for_bob = true
+        // enable_implicit_sync: false -> disable_implicit_sync = true
+        experimental::metal2_host_api::DataflowBufferSpec dfb_spec{
+            .unique_id = DFB_NAME,
+            .entry_size = entry_size,
+            .num_entries = dfb_config.num_entries,
+            .data_format_metadata = dfb_config.data_format,
+            .disable_implicit_sync = !dfb_config.enable_implicit_sync,
+        };
+
+        experimental::metal2_host_api::KernelSpec producer_spec;
+        if (producer_type == DFBPorCType::DM) {
+            producer_spec = experimental::metal2_host_api::KernelSpec{
+                .unique_id = PRODUCER,
+                .source =
+                    experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                        "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp"},
+                .num_threads = static_cast<uint8_t>(dfb_config.num_producers),
+                .dfb_bindings = {{
+                    .dfb_spec_name = DFB_NAME,
+                    .local_accessor_name = "out",
+                    .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                    .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                }},
+                .compile_time_arg_bindings =
+                    {
+                        {"num_entries_per_producer", num_entries_per_producer},
+                        {"implicit_sync", static_cast<uint32_t>(dfb_config.enable_implicit_sync ? 1u : 0u)},
+                        {"consume_all", static_cast<uint32_t>(is_all ? 1u : 0u)},
+                        {"num_producers", dfb_config.num_producers},
+                    },
+                // Per-node varargs: [src_addr, chunk_offset]
+                .runtime_arguments_schema = {.num_runtime_varargs = 2},
+                .config_spec =
+                    experimental::metal2_host_api::DataMovementConfiguration{
+                        .gen2_data_movement_config =
+                            experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+            };
+        } else {
+            producer_spec = experimental::metal2_host_api::KernelSpec{
+                .unique_id = PRODUCER,
+                .source =
+                    experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                        "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_producer.cpp"},
+                .num_threads = static_cast<uint8_t>(dfb_config.num_producers),
+                .dfb_bindings = {{
+                    .dfb_spec_name = DFB_NAME,
+                    .local_accessor_name = "out",
+                    .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                    .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+                }},
+                .compile_time_arg_bindings = {{"num_entries_per_producer", num_entries_per_producer}},
+                .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
+            };
+        }
+
+        experimental::metal2_host_api::KernelSpec consumer_spec;
+        if (consumer_type == DFBPorCType::DM) {
+            consumer_spec = experimental::metal2_host_api::KernelSpec{
+                .unique_id = CONSUMER,
+                .source =
+                    experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                        "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer.cpp"},
+                .num_threads = static_cast<uint8_t>(dfb_config.num_consumers),
+                .dfb_bindings = {{
+                    .dfb_spec_name = DFB_NAME,
+                    .local_accessor_name = "in",
+                    .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                    .access_pattern = consumer_pattern,
+                }},
+                .compile_time_arg_bindings =
+                    {
+                        {"num_entries_per_consumer", num_entries_per_consumer},
+                        {"blocked_consumer", static_cast<uint32_t>(is_all ? 1u : 0u)},
+                        {"implicit_sync", static_cast<uint32_t>(dfb_config.enable_implicit_sync ? 1u : 0u)},
+                        {"num_consumers", dfb_config.num_consumers},
+                    },
+                // Per-node varargs: [dst_addr, chunk_offset]
+                .runtime_arguments_schema = {.num_runtime_varargs = 2},
+                .config_spec =
+                    experimental::metal2_host_api::DataMovementConfiguration{
+                        .gen2_data_movement_config =
+                            experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+            };
+        } else {
+            consumer_spec = experimental::metal2_host_api::KernelSpec{
+                .unique_id = CONSUMER,
+                .source =
+                    experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                        "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_consumer.cpp"},
+                .num_threads = static_cast<uint8_t>(dfb_config.num_consumers),
+                .dfb_bindings = {{
+                    .dfb_spec_name = DFB_NAME,
+                    .local_accessor_name = "in",
+                    .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                    .access_pattern = consumer_pattern,
+                }},
+                .compile_time_arg_bindings = {{"num_entries_per_consumer", num_entries_per_consumer}},
+                .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
+            };
+        }
+
+        experimental::metal2_host_api::WorkUnitSpec wu{
+            .unique_id = "main",
+            .kernels = {PRODUCER, CONSUMER},
+            .target_nodes = core_range_set,
+        };
+
+        experimental::metal2_host_api::ProgramSpec spec{
+            .program_id = "single_dfb",
+            .kernels = {producer_spec, consumer_spec},
+            .dataflow_buffers = {dfb_spec},
+            .work_units = {wu},
+            // Implicit-sync DFBs need DM0/DM1 setup; lift the reservation only when needed.
+            ._unsafe_disable_dm0_dm1_reservation_for_bob = dfb_config.enable_implicit_sync,
+        };
+
+        program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
+
+        // Per-node runtime varargs: [addr, chunk_offset] for each DM kernel.
+        using NodeVarargs = experimental::metal2_host_api::ProgramRunParams::KernelRunParams::NodeVarargs;
+        auto build_dm_varargs = [&](uint32_t addr) {
+            std::vector<NodeVarargs> result;
+            result.reserve(core_to_chunk_offset.size());
+            for (const auto& [core, chunk_offset] : core_to_chunk_offset) {
+                result.push_back(
+                    NodeVarargs{experimental::metal2_host_api::NodeCoord{core.x, core.y}, {addr, chunk_offset}});
+            }
+            return result;
+        };
+
+        experimental::metal2_host_api::ProgramRunParams run_params;
+        experimental::metal2_host_api::ProgramRunParams::KernelRunParams producer_params{.kernel_spec_name = PRODUCER};
+        if (producer_type == DFBPorCType::DM) {
+            producer_params.runtime_varargs = build_dm_varargs(static_cast<uint32_t>(in_buffer->address()));
+        }
+        experimental::metal2_host_api::ProgramRunParams::KernelRunParams consumer_params{.kernel_spec_name = CONSUMER};
+        if (consumer_type == DFBPorCType::DM) {
+            consumer_params.runtime_varargs = build_dm_varargs(static_cast<uint32_t>(out_buffer->address()));
+        }
+        run_params.kernel_run_params = {producer_params, consumer_params};
+        experimental::metal2_host_api::SetProgramRunParameters(program, run_params);
+    } else {
+        program = CreateProgram();
+
+        std::vector<uint32_t> producer_cta = {
+            (uint32_t)in_buffer->address(),
+            num_entries_per_producer,
+            (uint32_t)dfb_config.enable_implicit_sync,
+            (uint32_t)is_all};
+        tt::tt_metal::TensorAccessorArgs(in_buffer).append_to(producer_cta);
+
+        KernelHandle producer_kernel;
+        if (producer_type == DFBPorCType::DM) {
+            producer_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp",
+                core_range_set,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .compile_args = producer_cta});
+        } else {
+            producer_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_producer.cpp",
+                core_range_set,
+                ComputeConfig{.compile_args = producer_cta});
+        }
+
+        std::vector<uint32_t> consumer_cta = {
+            (uint32_t)out_buffer->address(),
+            num_entries_per_consumer,
+            (uint32_t)is_all,
+            (uint32_t)dfb_config.enable_implicit_sync};
+        tt::tt_metal::TensorAccessorArgs(out_buffer).append_to(consumer_cta);
+
+        KernelHandle consumer_kernel;
+        if (consumer_type == DFBPorCType::DM) {
+            consumer_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_consumer.cpp",
+                core_range_set,
+                DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .compile_args = consumer_cta});
+        } else {
+            consumer_kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_consumer.cpp",
+                core_range_set,
+                ComputeConfig{.compile_args = consumer_cta});
+        }
+
+        auto logical_dfb_id = experimental::dfb::CreateDataflowBuffer(program, core_range_set, dfb_config);
+        experimental::dfb::BindDataflowBufferToProducerConsumerKernels(
+            program, logical_dfb_id, producer_kernel, consumer_kernel);
+
+        auto dfb = program.impl().get_dataflow_buffer(logical_dfb_id);
+        const uint32_t producer_mask = dfb->config.producer_risc_mask;
+        const uint32_t consumer_mask = dfb->config.consumer_risc_mask;
+
+        for (const auto& [core, chunk_offset] : core_to_chunk_offset) {
+            SetRuntimeArgs(program, producer_kernel, core, {producer_mask, chunk_offset});
+            SetRuntimeArgs(program, consumer_kernel, core, {consumer_mask, (uint32_t)logical_dfb_id, chunk_offset});
+        }
+    }
+
+    // Generate input once; shared by in_buffer write, L1 pre-fill, and verification.
+    auto input = tt::test_utils::generate_uniform_random_vector<uint32_t>(0, 100, total_buffer_size / sizeof(uint32_t));
 
     IDevice* device = mesh_device->get_devices()[0];
+    const uint32_t words_per_core = entries_per_core * entry_size / sizeof(uint32_t);
 
+    // For Tensix → DM: pre-fill each core's DFB L1 with its input chunk so the
+    // Tensix producer kernel can read from L1 while DM consumer drains to DRAM.
+    //
+    // Single-DFB tests place the DFB at the L1 base allocator address.
     if (producer_type == DFBPorCType::TENSIX) {
-        prefill_tensix_producer_l1(device, ctx);
+        const uint32_t dfb_l1_addr =
+            static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
+        for (const auto& [core, co] : core_to_chunk_offset) {
+            std::vector<uint32_t> slice(
+                input.begin() + co * entry_size / sizeof(uint32_t),
+                input.begin() + co * entry_size / sizeof(uint32_t) + words_per_core);
+            detail::WriteToDeviceL1(device, core, dfb_l1_addr, slice);
+        }
     }
 
     // Launch program; verify out_buffer only for DM → DM paths (Tensix consumer
     // does not write to DRAM, so out_buffer verification is skipped there).
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
     execute_program_and_verify(
         mesh_device,
         program,
-        ctx.in_buffer,
-        ctx.out_buffer,
+        in_buffer,
+        out_buffer,
         zero_coord,
-        ctx.input,
+        input,
         /*verify_output=*/(consumer_type == DFBPorCType::DM));
 
+    // For DM → Tensix: verify each core's DFB L1 against the expected input chunk.
     if (consumer_type == DFBPorCType::TENSIX) {
-        verify_tensix_consumer_l1(device, ctx);
+        const uint32_t dfb_l1_addr =
+            static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
+        const uint32_t total_size = dfb_config.num_entries * entry_size;
+        for (const auto& [core, co] : core_to_chunk_offset) {
+            std::vector<uint32_t> l1_data;
+            detail::ReadFromDeviceL1(device, core, dfb_l1_addr, total_size, l1_data);
+            std::vector<uint32_t> expected(
+                input.begin() + co * entry_size / sizeof(uint32_t),
+                input.begin() + co * entry_size / sizeof(uint32_t) + words_per_core);
+            if (expected != l1_data) {
+                std::cout << "expected: ";
+                for (const auto& e : expected) {
+                    std::cout << e << " ";
+                }
+                std::cout << std::endl;
+                std::cout << "l1_data: ";
+                for (const auto& l : l1_data) {
+                    std::cout << l << " ";
+                }
+                std::cout << std::endl;
+            }
+            EXPECT_EQ(expected, l1_data) << "DFB L1 mismatch on core (" << core.x << "," << core.y << ")";
+        }
     }
 }
 
@@ -1598,7 +1530,7 @@ TEST_F(MeshDeviceFixture, TensixIntraAndRemapperTest_4Neo_DM1Sx4B) {
     };
     experimental::metal2_host_api::SetProgramRunParameters(program, run_params);
 
-    // L1 layout follows DFB creation order in dataflow_buffers:
+    // L1 layout follows DFB creation order:
     //   [l1_base + 0              ] -> dfb(0) remapper ring  (num_entries * entry_size bytes)
     //   [l1_base + remapper_size  ] -> dfb(1) intra ring     (num_entries * entry_size bytes)
     const uint32_t l1_base           = static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
