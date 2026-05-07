@@ -17,12 +17,6 @@ using uint32_t = std::uint32_t;
 
 namespace ttnn::prim {
 
-namespace {
-namespace CMAKE_UNIQUE_NAMESPACE {
-
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
-
 // =============================================================================
 // LayerNormPreAllGatherProgramFactory - Normal (non-Welford, non-2D) operation
 // =============================================================================
@@ -31,8 +25,6 @@ LayerNormPreAllGatherProgramFactory::cached_program_t LayerNormPreAllGatherProgr
     const LayerNormPreAllGatherParams& operation_attributes,
     const LayerNormPreAllGatherInputs& tensor_args,
     Tensor& output) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
-
     const auto& a = tensor_args.input;
     const auto& b = tensor_args.residual_input_tensor;
     const bool fuse_pre_add = b.has_value();
@@ -312,8 +304,6 @@ LayerNormPreAllGather2DProgramFactory::cached_program_t LayerNormPreAllGather2DP
     const LayerNormPreAllGatherParams& operation_attributes,
     const LayerNormPreAllGatherInputs& tensor_args,
     Tensor& output) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
-
     const auto& a = tensor_args.input;
     const auto& b = tensor_args.residual_input_tensor;
     const bool fuse_pre_add = b.has_value();

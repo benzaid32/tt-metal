@@ -17,18 +17,10 @@ using uint32_t = std::uint32_t;
 
 namespace ttnn::prim {
 
-namespace {
-namespace CMAKE_UNIQUE_NAMESPACE {
-
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
-
 LayerNormPreAllGatherWelfordProgramFactory::cached_program_t LayerNormPreAllGatherWelfordProgramFactory::create(
     const LayerNormPreAllGatherParams& operation_attributes,
     const LayerNormPreAllGatherInputs& tensor_args,
     Tensor& output) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
-
     const auto& a = tensor_args.input;
     const auto& b = tensor_args.residual_input_tensor;
     const bool fuse_pre_add = b.has_value();
@@ -177,8 +169,7 @@ LayerNormPreAllGatherWelfordProgramFactory::cached_program_t LayerNormPreAllGath
         tt::tt_metal::CreateCircularBuffer(program, all_cores, cb_fused_config);
     }
 
-    // LN and RMS shared intermediates
-    // c_intermed0 -> x^2
+    // c_1 -> x^2 (welford finalize buffer; layernorm-only since RMSNorm+Welford is rejected above)
     auto cb_intermed0_config =
         tt::tt_metal::CircularBufferConfig(in0_tiles * single_tile_size, {{tt::CBIndex::c_1, cb_data_format}})
             .set_page_size(tt::CBIndex::c_1, single_tile_size);
