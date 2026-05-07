@@ -39,7 +39,7 @@ inline void _llk_unpack_tilize_wrapper_(
     const bool narrow_tile                = false)
 {
     (void)block_ct_dim;
-    _llk_unpack_tilize_(base_address, tile_index, unpack_src_format, unpack_dst_format, 0, face_r_dim, num_faces, narrow_tile);
+    _llk_unpack_tilize_(base_address, tile_index, unpack_src_format, unpack_dst_format, 0 /* block_ct_dim */, face_r_dim, num_faces, narrow_tile);
 }
 
 inline void _llk_unpack_tilize_uninit_wrapper_(

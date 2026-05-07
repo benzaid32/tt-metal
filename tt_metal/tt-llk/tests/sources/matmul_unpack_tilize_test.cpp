@@ -29,7 +29,6 @@ constexpr std::uint32_t buffer_B_tilized = 0xA1000;
 #include "llk_lib_unpack_wrappers.h"
 #include "llk_unpack_AB_matmul.h"
 #include "llk_unpack_common.h"
-#include "llk_unpack_tilize.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -53,11 +52,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     _llk_unpack_tilize_init_(formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1, FACE_R_DIM, false);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_A[0]), 0, formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, block_ct_dim, FACE_R_DIM, 4, false);
+        L1_ADDRESS(params.buffer_A[0]),
+        0 /* tile_index */,
+        formats_array[run].unpack_A_src,
+        formats_array[run].unpack_A_dst,
+        block_ct_dim,
+        FACE_R_DIM,
+        4 /* num_faces */,
+        false);
 
     _llk_unpack_tilize_init_(formats_array[run].unpack_B_src, formats_array[run].unpack_B_dst, 1, FACE_R_DIM, false);
     _llk_unpack_tilize_wrapper_(
-        L1_ADDRESS(params.buffer_B[0]), 0, formats_array[run].unpack_B_src, formats_array[run].unpack_B_dst, block_ct_dim, FACE_R_DIM, 4, false);
+        L1_ADDRESS(params.buffer_B[0]),
+        0 /* tile_index */,
+        formats_array[run].unpack_B_src,
+        formats_array[run].unpack_B_dst,
+        block_ct_dim,
+        FACE_R_DIM,
+        4 /* num_faces */,
+        false);
 
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(
         semaphore::PACK_DONE); // Unpacker waits on signal when packer will increment semaphore to 1 (waits while semaphore == 0), utilizing SEMWAIT.
@@ -71,7 +84,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         tile_size); // have to reconfigure unpack kernel data formats_array if they change in this run
     _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE, false>(
         formats_array[run].unpack_B_src, formats_array[run].unpack_B_dst, tile_size);
-    _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, 4, FACE_R_DIM);
+    _llk_unpack_tilize_uninit_wrapper_(formats_array[run].unpack_A_dst, 4 /* num_faces */, FACE_R_DIM);
     _llk_unpack_AB_matmul_init_<>();
     _llk_unpack_AB_matmul_<>(L1_ADDRESS(buffer_A_tilized), L1_ADDRESS(buffer_B_tilized), 0, 0, tile_size, tile_size);
 }
@@ -81,8 +94,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_MATH
 
 #include "llk_lib_math_wrappers.h"
-#include "llk_math_common.h"
-#include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_math_matmul.h"
 #include "params.h"
 
@@ -102,7 +113,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const bool TILIZE = true;
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, TILIZE, is_int_fpu_en>(
-        4, formats_array[run].math);
+        4 /* num_faces */, formats_array[run].math);
 
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats_array[run].math, formats_array[run].math);
@@ -134,7 +145,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_PACK
 
 #include "llk_lib_pack_wrappers.h"
-#include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
 
@@ -150,7 +160,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     int run           = 0; // first L1-to-L1 run, we access the first set of formats_array in our array
     const bool TILIZE = true;
-    _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, UNTILIZE, TILIZE>(formats_array[run].pack_src, formats_array[run].pack_dst, 16 * 16 * 4);
+    _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, UNTILIZE, TILIZE>(
+        formats_array[run].pack_src, formats_array[run].pack_dst, 16 * 16 * 4 /* tile_size */);
     _llk_pack_init_wrapper_<UNTILIZE, false, TILIZE>(formats_array[run].pack_dst);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, UNTILIZE>();
 
