@@ -1329,18 +1329,7 @@ static void run_intra_tensix_dfb_program(
     uint32_t num_threads) {
     IDevice* device = mesh_device->get_devices()[0];
 
-    experimental::dfb::DataflowBufferConfig dfb_config{
-        .entry_size = entry_size,
-        .num_entries = num_entries,
-        .num_producers = num_threads,
-        .pap = dfb::AccessPattern::STRIDED,
-        .num_consumers = num_threads,
-        .cap = dfb::AccessPattern::STRIDED,
-        .enable_implicit_sync = false,
-        .tensix_scope = experimental::dfb::TensixScope::INTRA};
-
-    Program program = CreateProgram();
-    CoreCoord logical_core = CoreCoord(0, 0);
+    CoreCoord logical_core(0, 0);
     CoreRangeSet core_range_set(CoreRange(logical_core, logical_core));
 
     const uint32_t words_per_entry = entry_size / sizeof(uint32_t);
@@ -1351,22 +1340,68 @@ static void run_intra_tensix_dfb_program(
         num_entries, num_threads);
     const uint32_t entries_per_neo = num_entries / num_threads;
 
-    const std::string intra_kernel_path = "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_intra.cpp";
-    std::vector<uint32_t> cta = {entries_per_neo, words_per_entry};
+    constexpr const char* DFB_NAME = "dfb";
+    constexpr const char* COMPUTE_KERNEL = "compute";
 
-    KernelHandle compute_kernel = CreateKernel(
-        program,
-        intra_kernel_path,
-        core_range_set,
-        experimental::quasar::QuasarComputeConfig{
-            .num_threads_per_cluster = num_threads,
-            .compile_args = cta});
+    // Legacy enable_implicit_sync = false -> disable_implicit_sync = true.
+    // (Self-looped INTRA DFBs require implicit sync OFF at the lower DFB layer.)
+    experimental::metal2_host_api::DataflowBufferSpec dfb_spec{
+        .unique_id = DFB_NAME,
+        .entry_size = entry_size,
+        .num_entries = num_entries,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+        .disable_implicit_sync = true,
+    };
 
-    auto logical_dfb_id = experimental::dfb::CreateDataflowBuffer(program, core_range_set, dfb_config);
-    // Bind the same kernel as both producer and consumer: packer TRISC2 and unpacker TRISC0
-    // on each Neo share the Tensix-only TC allocated for that Neo.
-    experimental::dfb::BindDataflowBufferToProducerConsumerKernels(
-        program, logical_dfb_id, compute_kernel, compute_kernel);
+    // The compute kernel self-loops the DFB: packer TRISC2 and unpacker TRISC0
+    // on each Neo share the Tensix-only TC allocated for that Neo. The INTRA
+    // self-loop scope is the default, but we set it explicitly to make the
+    // contract visible at the call site (matches the legacy TensixScope::INTRA).
+    experimental::metal2_host_api::KernelSpec compute_spec{
+        .unique_id = COMPUTE_KERNEL,
+        .source =
+            experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                "tests/tt_metal/tt_metal/test_kernels/compute/dfb_t6_intra.cpp"},
+        .num_threads = static_cast<uint8_t>(num_threads),
+        .dfb_bindings =
+            {{
+                 .dfb_spec_name = DFB_NAME,
+                 .local_accessor_name = "out",
+                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = DFB_NAME,
+                 .local_accessor_name = "in",
+                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+             }},
+        .compile_time_arg_bindings =
+            {
+                {"entries_per_neo", entries_per_neo},
+                {"words_per_entry", words_per_entry},
+            },
+        .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
+        .dfb_compute_self_loop_scopes = {{
+            .dfb_spec_name = DFB_NAME,
+            .scope = experimental::metal2_host_api::KernelSpec::DFBComputeSelfLoopScope::Scope::INTRA,
+        }},
+    };
+
+    experimental::metal2_host_api::WorkUnitSpec wu{
+        .unique_id = "main",
+        .kernels = {COMPUTE_KERNEL},
+        .target_nodes = core_range_set,
+    };
+
+    experimental::metal2_host_api::ProgramSpec spec{
+        .program_id = "intra_tensix_dfb",
+        .kernels = {compute_spec},
+        .dataflow_buffers = {dfb_spec},
+        .work_units = {wu},
+    };
+
+    Program program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
 
     const uint32_t total_size = num_entries * entry_size;
     auto input = tt::test_utils::generate_uniform_random_vector<uint32_t>(
@@ -1410,7 +1445,8 @@ TEST_F(MeshDeviceFixture, TensixIntraAndRemapperTest_4Neo_DM1Sx4B) {
         GTEST_SKIP() << "Skipping combined intra-tensix + remapper DFB test for WH/BH until DFB is backported";
     }
 
-    IDevice* device = this->devices_.at(0)->get_devices()[0];
+    auto& mesh_device = this->devices_.at(0);
+    IDevice* device = mesh_device->get_devices()[0];
     CoreCoord logical_core(0, 0);
     CoreRangeSet core_range_set(CoreRange(logical_core, logical_core));
 
@@ -1420,80 +1456,149 @@ TEST_F(MeshDeviceFixture, TensixIntraAndRemapperTest_4Neo_DM1Sx4B) {
     const uint32_t words_per_entry = entry_size / sizeof(uint32_t);
     const uint32_t entries_per_neo = num_entries / num_neos;  // = 4
 
-    // dfb(0): DM->Tensix, 1Sx4B with remapper, implicit sync enabled.
-    experimental::dfb::DataflowBufferConfig remapper_dfb_config{
-        .entry_size           = entry_size,
-        .num_entries          = num_entries,
-        .num_producers        = 1,
-        .pap                  = dfb::AccessPattern::STRIDED,
-        .num_consumers        = num_neos,
-        .cap                  = dfb::AccessPattern::ALL,
-        .enable_implicit_sync = true};
+    constexpr const char* REMAPPER_DFB = "remapper_dfb";
+    constexpr const char* INTRA_DFB = "intra_dfb";
+    constexpr const char* DM_PRODUCER = "dm_producer";
+    constexpr const char* COMPUTE = "compute";
+
+    // dfb(0): DM->Tensix, 1Sx4B with remapper, legacy enable_implicit_sync = true ->
+    // disable_implicit_sync = false (default). Program-level
+    // _unsafe_disable_dm0_dm1_reservation_for_bob = true is required because of this DFB.
+    experimental::metal2_host_api::DataflowBufferSpec remapper_dfb_spec{
+        .unique_id = REMAPPER_DFB,
+        .entry_size = entry_size,
+        .num_entries = num_entries,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
 
     // dfb(1): intra-tensix, 4 packer->unpacker pairs, hidden TCs.
-    experimental::dfb::DataflowBufferConfig intra_dfb_config{
-        .entry_size           = entry_size,
-        .num_entries          = num_entries,
-        .num_producers        = num_neos,
-        .pap                  = dfb::AccessPattern::STRIDED,
-        .num_consumers        = num_neos,
-        .cap                  = dfb::AccessPattern::STRIDED,
-        .enable_implicit_sync = false,
-        .tensix_scope         = experimental::dfb::TensixScope::INTRA};
+    // Legacy enable_implicit_sync = false -> disable_implicit_sync = true.
+    // (Self-looped INTRA DFBs require implicit sync OFF at the lower DFB layer.)
+    experimental::metal2_host_api::DataflowBufferSpec intra_dfb_spec{
+        .unique_id = INTRA_DFB,
+        .entry_size = entry_size,
+        .num_entries = num_entries,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+        .disable_implicit_sync = true,
+    };
 
     const uint32_t buf_size = num_entries * entry_size;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     distributed::DeviceLocalBufferConfig local_cfg{.page_size = entry_size, .buffer_type = BufferType::DRAM};
     auto in_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = buf_size}, local_cfg, this->devices_.at(0).get());
-
-    Program program = CreateProgram();
+        distributed::ReplicatedBufferConfig{.size = buf_size}, local_cfg, mesh_device.get());
 
     // DM producer (1 thread, implicit sync enabled): reads DRAM in_buffer -> dfb(0) via NOC.
-    std::vector<uint32_t> dm_cta = {
-        (uint32_t)in_buffer->address(),
-        num_entries,   // num_entries_per_producer: 1 producer owns all entries
-        1u,            // implicit_sync = true
-        0u};           // consume_all = false (producer is always STRIDED)
-    tt::tt_metal::TensorAccessorArgs(in_buffer).append_to(dm_cta);
+    // Quasar branch of dfb_producer.cpp uses named CTAs and runtime varargs [src_addr, chunk_offset].
+    experimental::metal2_host_api::KernelSpec dm_producer_spec{
+        .unique_id = DM_PRODUCER,
+        .source =
+            experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp"},
+        .num_threads = 1,
+        .dfb_bindings = {{
+            .dfb_spec_name = REMAPPER_DFB,
+            .local_accessor_name = "out",
+            .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+            .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+        }},
+        .compile_time_arg_bindings =
+            {
+                {"num_entries_per_producer", num_entries},  // 1 producer owns all entries
+                {"implicit_sync", 1u},
+                {"consume_all", 0u},  // producer is always STRIDED
+                {"num_producers", 1u},
+            },
+        // Per-node varargs: [src_addr, chunk_offset]
+        .runtime_arguments_schema = {.num_runtime_varargs = 2},
+        .config_spec =
+            experimental::metal2_host_api::DataMovementConfiguration{
+                .gen2_data_movement_config =
+                    experimental::metal2_host_api::DataMovementConfiguration::Gen2DataMovementConfig{}},
+    };
 
-    auto dm_producer_kernel = experimental::quasar::CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/dfb_producer.cpp",
-        core_range_set,
-        experimental::quasar::QuasarDataMovementConfig{
-            .num_threads_per_cluster = 1, .compile_args = dm_cta});
-
-    // Create DFBs: remapper first (-> logical ID 0), intra-tensix second (-> logical ID 1).
-    auto remapper_dfb_id = experimental::dfb::CreateDataflowBuffer(program, core_range_set, remapper_dfb_config);
-    auto intra_dfb_id    = experimental::dfb::CreateDataflowBuffer(program, core_range_set, intra_dfb_config);
-
-    // Combined compute kernel (4 Neo clusters):
+    // Combined compute kernel (4 Neo clusters): consumes dfb(0) (remapper, ALL pattern)
+    // and self-loops dfb(1) (intra-tensix, STRIDED).
     //   CTA[0] = num_entries      - ALL consumer loop count (each UNPACK sees all 16 entries)
     //   CTA[1] = entries_per_neo  - intra-tensix loop count per Neo (= 4)
     //   CTA[2] = words_per_entry  - words per dfb(1) entry for in-place increment
-    std::vector<uint32_t> compute_cta = {num_entries, entries_per_neo, words_per_entry};
+    // dfb_compute_self_loop_scopes is set ONLY for the intra DFB; the remapper DFB has
+    // a separate producer kernel and does not self-loop.
+    experimental::metal2_host_api::KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source =
+            experimental::metal2_host_api::KernelSpec::SourceFilePath{
+                "tests/tt_metal/tt_metal/test_kernels/compute/dfb_intra_and_consume_all.cpp"},
+        .num_threads = static_cast<uint8_t>(num_neos),
+        .dfb_bindings =
+            {{
+                 .dfb_spec_name = REMAPPER_DFB,
+                 .local_accessor_name = "remapper_in",
+                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::ALL,
+             },
+             {
+                 .dfb_spec_name = INTRA_DFB,
+                 .local_accessor_name = "intra_out",
+                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::PRODUCER,
+                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+             },
+             {
+                 .dfb_spec_name = INTRA_DFB,
+                 .local_accessor_name = "intra_in",
+                 .endpoint_type = experimental::metal2_host_api::KernelSpec::DFBEndpointType::CONSUMER,
+                 .access_pattern = experimental::metal2_host_api::DFBAccessPattern::STRIDED,
+             }},
+        .compile_time_arg_bindings =
+            {
+                {"num_entries_consumer", num_entries},
+                {"entries_per_neo", entries_per_neo},
+                {"words_per_entry", words_per_entry},
+            },
+        .config_spec = experimental::metal2_host_api::ComputeConfiguration{},
+        .dfb_compute_self_loop_scopes = {{
+            .dfb_spec_name = INTRA_DFB,
+            .scope = experimental::metal2_host_api::KernelSpec::DFBComputeSelfLoopScope::Scope::INTRA,
+        }},
+    };
 
-    auto compute_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/dfb_intra_and_consume_all.cpp",
-        core_range_set,
-        experimental::quasar::QuasarComputeConfig{
-            .num_threads_per_cluster = num_neos, .compile_args = compute_cta});
+    experimental::metal2_host_api::WorkUnitSpec wu{
+        .unique_id = "main",
+        .kernels = {DM_PRODUCER, COMPUTE},
+        .target_nodes = core_range_set,
+    };
 
-    // dfb(0): DM producer -> compute ALL consumer (remapper fans out 1 TC post to 4 UNPACK TCs).
-    experimental::dfb::BindDataflowBufferToProducerConsumerKernels(
-        program, remapper_dfb_id, dm_producer_kernel, compute_kernel);
-    // dfb(1): compute kernel is both producer (PACK TRISC) and consumer (UNPACK TRISC).
-    experimental::dfb::BindDataflowBufferToProducerConsumerKernels(
-        program, intra_dfb_id, compute_kernel, compute_kernel);
+    // DFB order in dataflow_buffers determines logical DFB IDs used by the kernel
+    // (dfb_intra_and_consume_all.cpp uses positional access: dfb_consumer(0)=remapper,
+    // dfb_intra(1)=intra). Keep remapper first to match.
+    experimental::metal2_host_api::ProgramSpec spec{
+        .program_id = "intra_and_remapper_dfb",
+        .kernels = {dm_producer_spec, compute_spec},
+        .dataflow_buffers = {remapper_dfb_spec, intra_dfb_spec},
+        .work_units = {wu},
+        // Implicit-sync remapper DFB requires DM0/DM1 setup; lift the reservation.
+        ._unsafe_disable_dm0_dm1_reservation_for_bob = true,
+    };
 
-    // Runtime args for DM producer (dfb_producer.cpp: [0]=producer_mask, [1]=chunk_offset).
-    auto remapper_dfb_impl = program.impl().get_dataflow_buffer(remapper_dfb_id);
-    const uint32_t dm_producer_mask = remapper_dfb_impl->config.producer_risc_mask;
-    SetRuntimeArgs(program, dm_producer_kernel, logical_core, {dm_producer_mask, 0u /*chunk_offset*/});
+    Program program = experimental::metal2_host_api::MakeProgramFromSpec(*mesh_device, spec);
 
-    // L1 layout follows DFB creation order:
+    // Per-node runtime varargs for DM producer: [src_addr, chunk_offset].
+    using NodeVarargs = experimental::metal2_host_api::ProgramRunParams::KernelRunParams::NodeVarargs;
+    experimental::metal2_host_api::ProgramRunParams run_params;
+    run_params.kernel_run_params = {
+        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+            .kernel_spec_name = DM_PRODUCER,
+            .runtime_varargs = {NodeVarargs{
+                experimental::metal2_host_api::NodeCoord{logical_core.x, logical_core.y},
+                {static_cast<uint32_t>(in_buffer->address()), 0u}}},
+        },
+        experimental::metal2_host_api::ProgramRunParams::KernelRunParams{
+            .kernel_spec_name = COMPUTE,
+        },
+    };
+    experimental::metal2_host_api::SetProgramRunParameters(program, run_params);
+
+    // L1 layout follows DFB creation order in dataflow_buffers:
     //   [l1_base + 0              ] -> dfb(0) remapper ring  (num_entries * entry_size bytes)
     //   [l1_base + remapper_size  ] -> dfb(1) intra ring     (num_entries * entry_size bytes)
     const uint32_t l1_base           = static_cast<uint32_t>(device->allocator()->get_base_allocator_addr(HalMemType::L1));
