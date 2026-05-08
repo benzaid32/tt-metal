@@ -115,7 +115,13 @@ ConcatProgramFactory::cached_program_t ConcatProgramFactory::create(
     TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
 
     const uint32_t src0_cb_index = 0;
-    const uint32_t num_input_pages = 2;
+    // Depth=2 is a prefetch optimization; fall back to depth=1 when it would overflow L1.
+    const uint32_t l1_budget =
+        (device->l1_size_per_core() / 2) - device->allocator()->get_base_allocator_addr(HalMemType::L1);
+    uint32_t num_input_pages = 2;
+    if (num_input_pages * single_page_size > l1_budget) {
+        num_input_pages = 1;
+    }
     CircularBufferConfig cb_src0_config =
         CircularBufferConfig(num_input_pages * single_page_size, {{src0_cb_index, cb_data_format}})
             .set_page_size(src0_cb_index, single_page_size);
