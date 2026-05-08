@@ -108,37 +108,48 @@ on:
     - cron: "0 4 * * *"  # Every day at 4:00 UTC
 
 jobs:
-  generate-card-matrix:
+  generate-model-matrix:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - name: Set matrix
+      - name: Checkout the repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            tests/pipeline_reorg
+          sparse-checkout-cone-mode: true
+      - name: Install dependencies
+        run: pip3 install PyYAML
+      - name: Build per-model matrix
         id: set-matrix
+        env:
+          SELECTED_MODEL: ${{ inputs.model || 'all' }}
         run: |
-          all_systems='[
-            {"name": "P150 (1xP150)", "weights-cache-mode": "local-disk", "num_devices": 1, "sku": "bh_p150_perf"},
-            {"name": "P150 (1xP150)", "weights-cache-mode": "cloud-mlperf", "num_devices": 1, "sku": "bh_p150"},
-            {"name": "P150 CIv2 (1xP150)", "weights-cache-mode": "lfc", "num_devices": 1, "sku": "bh_p150b_civ2"},
-            {"name": "Quietbox (4xP150)", "weights-cache-mode": "local-disk", "num_devices": 4, "sku": "bh_llmbox"},
-            {"name": "DeskBox (2xP150)", "weights-cache-mode": "cloud-mlperf", "num_devices": 2, "sku": "bh_deskbox"},
-            {"name": "LoudBox (8xP150)", "weights-cache-mode": "cloud-mlperf", "num_devices": 8, "sku": "bh_loudbox"},
-            {"name": "P300 (1xP300)", "weights-cache-mode": "lfc", "num_devices": 2, "sku": "bh_p300"},
-            {"name": "QuietBox 2 (2xP300)", "weights-cache-mode": "local-disk", "num_devices": 4, "sku": "bh_quietbox_2"}
-          ]'
-          # Schedule or "all": use all systems; otherwise filter by selected system name
-          selected_system_type="${{ inputs.system-type || 'all' }}"
-          if [[ "${{ github.event_name }}" == "schedule" || "$selected_system_type" == "all" ]]; then
-            matrix_output=$(echo "{\"test-group\": $all_systems}" | jq -c .)
+          set -e
+          all_models=$(python3 - <<'PY'
+          import json, yaml
+          with open("tests/pipeline_reorg/blackhole_demo_tests.yaml") as f:
+              tests = yaml.safe_load(f) or []
+          seen = []
+          for t in tests:
+              m = t.get("model-name")
+              if m and m not in seen:
+                  seen.append(m)
+          print(json.dumps(seen))
+          PY
+          )
+          if [[ "$SELECTED_MODEL" == "all" ]]; then
+              models="$all_models"
           else
-            filtered=$(echo "$all_systems" | jq -c --arg name "$selected_system_type" '[.[] | select(.name == $name)]')
-            if [[ "$filtered" == "[]" ]]; then
-              echo "Error: No system found matching system-type=\"$selected_system_type\". Valid options: all, or one of the system names from the matrix." >&2
-              exit 1
-            fi
-            matrix_output=$(echo "{\"test-group\": $filtered}" | jq -c .)
+              models=$(echo "$all_models" | jq -c --arg m "$SELECTED_MODEL" 'map(select(. == $m))')
+              if [[ "$models" == "[]" ]]; then
+                  echo "Error: model='$SELECTED_MODEL' is not present in tests/pipeline_reorg/blackhole_demo_tests.yaml. Valid options: 'all' or one of: $all_models" >&2
+                  exit 1
+              fi
           fi
-          echo "Selected system type: $selected_system_type"
+          matrix_output=$(echo "{\"model\": $models}" | jq -c .)
+          echo "Selected model: $SELECTED_MODEL"
           echo "Matrix output: $matrix_output"
           echo "matrix=$matrix_output" >> $GITHUB_OUTPUT
   build-artifact:
@@ -153,17 +164,17 @@ jobs:
       platform: ${{ inputs.platform || 'Ubuntu 22.04' }}
       enable-lto: ${{ inputs.enable-lto || false }}
   blackhole-demo-tests:
-    needs: [build-artifact, generate-card-matrix]
+    needs: [build-artifact, generate-model-matrix]
     secrets: inherit
     uses: ./.github/workflows/blackhole-demo-tests-impl.yaml
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.generate-card-matrix.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.generate-model-matrix.outputs.matrix) }}
+    name: ${{ matrix.model }}
     with:
       docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
       build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
       wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
-      enabled-skus: ${{ matrix.test-group.sku }}
-      weights-cache-mode: ${{ matrix.test-group.weights-cache-mode }}
       regenerate-ttnn-cache: ${{ inputs.regenerate-ttnn-cache || false  }}
-      model: ${{ inputs.model || 'all' }}
+      model: ${{ matrix.model }}
+      system-type-filter: ${{ inputs.system-type || 'all' }}
