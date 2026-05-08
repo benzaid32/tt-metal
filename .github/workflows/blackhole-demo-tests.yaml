@@ -117,6 +117,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
+            .github
             tests/pipeline_reorg
           sparse-checkout-cone-mode: true
       - name: Install dependencies
@@ -125,31 +126,55 @@ jobs:
         id: set-matrix
         env:
           SELECTED_MODEL: ${{ inputs.model || 'all' }}
+          SYSTEM_TYPE_FILTER: ${{ inputs.system-type || 'all' }}
         run: |
           set -e
-          all_models=$(python3 - <<'PY'
-          import json, yaml
+          # Compute the distinct list of models that have at least one test
+          # entry targeting an SKU on the requested system. This keeps the
+          # run page from showing model groups that have no jobs to run after
+          # the system-type filter is applied.
+          models=$(python3 - <<'PY'
+          import json, os, sys, yaml
+
           with open("tests/pipeline_reorg/blackhole_demo_tests.yaml") as f:
               tests = yaml.safe_load(f) or []
-          seen = []
+          with open(".github/scripts/utils/blackhole_demo_systems.yaml") as f:
+              systems = yaml.safe_load(f) or {}
+
+          sku_to_system = {s["sku"]: s["name"] for s in systems.get("systems", [])}
+          selected_model = os.environ["SELECTED_MODEL"]
+          system_filter = os.environ["SYSTEM_TYPE_FILTER"]
+
+          all_models = []
+          matching_models = []
           for t in tests:
               m = t.get("model-name")
-              if m and m not in seen:
-                  seen.append(m)
-          print(json.dumps(seen))
+              if not m:
+                  continue
+              if m not in all_models:
+                  all_models.append(m)
+              if selected_model != "all" and m != selected_model:
+                  continue
+              if system_filter != "all":
+                  if not any(sku_to_system.get(sku) == system_filter
+                             for sku in (t.get("skus") or {}).keys()):
+                      continue
+              if m not in matching_models:
+                  matching_models.append(m)
+
+          if not matching_models:
+              print(
+                  f"::error::No tests match model='{selected_model}', "
+                  f"system-type='{system_filter}'. Available models: {all_models}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(json.dumps(matching_models))
           PY
           )
-          if [[ "$SELECTED_MODEL" == "all" ]]; then
-              models="$all_models"
-          else
-              models=$(echo "$all_models" | jq -c --arg m "$SELECTED_MODEL" 'map(select(. == $m))')
-              if [[ "$models" == "[]" ]]; then
-                  echo "Error: model='$SELECTED_MODEL' is not present in tests/pipeline_reorg/blackhole_demo_tests.yaml. Valid options: 'all' or one of: $all_models" >&2
-                  exit 1
-              fi
-          fi
           matrix_output=$(echo "{\"model\": $models}" | jq -c .)
           echo "Selected model: $SELECTED_MODEL"
+          echo "System-type filter: $SYSTEM_TYPE_FILTER"
           echo "Matrix output: $matrix_output"
           echo "matrix=$matrix_output" >> $GITHUB_OUTPUT
   build-artifact:
